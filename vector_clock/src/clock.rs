@@ -44,6 +44,17 @@ impl VectorClock {
         }
     }
 
+    pub fn common_ancestor(&self, other: &VectorClock) -> Option<VectorClock> {
+        if self.values.len() != other.values.len() {
+            return None;
+        }
+        let mut result = VectorClock::new(self.values.len());
+        for (i, counter) in other.values.iter().enumerate() {
+            result.values[i].version = self.values[i].version.min(counter.version);
+        }
+        Some(result)
+    }
+
     pub fn json(&self) -> Option<String> {
         serde_json::to_string(self).ok()
     }
