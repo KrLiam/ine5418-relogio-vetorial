@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = [
+    "vector_clock",
+    "card_game",
+]
