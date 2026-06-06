@@ -1,0 +1,478 @@
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read};
+use std::time::Duration;
+use std::{collections::HashMap, io::Write};
+use std::net::SocketAddr;
+use indexmap::{IndexSet, indexset};
+use mio::{Events, Interest, Poll, Token, net::{TcpListener, TcpStream}};
+use socket2::{Domain, Protocol, Socket, Type};
+use uuid::Uuid;
+
+use serde::{Deserialize, Serialize};
+
+
+// Helper to create a Mio TcpListener with port reuse enabled
+fn create_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let domain = Domain::for_address(addr);
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    
+    socket.set_reuse_address(true)?;
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    
+    let std_listener: std::net::TcpListener = socket.into();
+    Ok(TcpListener::from_std(std_listener))
+}
+
+// Helper to create an outbound Mio TcpStream originating from the listening port
+fn connect_stream(local_addr: SocketAddr, peer_addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let domain = Domain::for_address(local_addr);
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    
+    socket.set_reuse_address(true)?;
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    let _ = socket.bind(&local_addr.into());
+    let _ = socket.connect(&peer_addr.into());
+
+    let std_stream: std::net::TcpStream = socket.into();
+    Ok(TcpStream::from_std(std_stream))
+}
+
+/// Defines the state of the connection with a peer
+#[derive(Debug, Default)]
+pub enum PeerState {
+    #[default]
+    Closed,
+    Connecting,
+    Handshaking,
+    Connected(Uuid),
+    Failed(std::io::Error),
+}
+
+/// Stores data about a peer connection
+#[derive(Debug)]
+struct Peer<M> {
+    /// The socket address this peer is bound to
+    addr: SocketAddr,
+    /// The state of the connection with this peer
+    state: PeerState,
+    /// The stream with this peer
+    stream: TcpStream,
+    /// Messages that still need to be sent
+    send_buffer: VecDeque<ControlMessage<M>>,
+    /// Data read from the stream
+    read_buffer: Vec<u8>,
+}
+
+impl<M> Peer<M> {
+    /// Returns the UUID of this peer, if connected.
+    pub fn id(&self) -> Option<Uuid> {
+        match &self.state {
+            PeerState::Connected(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Returns a formatted value of the peer's UUID. If not connected, returns `?`.
+    pub fn id_fmt(&self) -> String {
+        match &self.state {
+            PeerState::Connected(id) => id.to_string(),
+            _ => "?".to_owned(),
+        }
+    }
+}
+
+/// A message with generic data `D` received from a peer.
+#[derive(Debug, Clone)]
+pub struct Message<D> {
+    pub sender: Uuid,
+    pub value: D,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ControlMessage<D> {
+    Handshake {
+        sender_id: Uuid,
+        requires_response: bool,
+    },
+    Data { data: D },
+}
+
+#[derive(Debug)]
+pub struct TcpGroup<D> {
+    local_id: Uuid,
+    local_addr: SocketAddr,
+    listener: TcpListener,
+    poll: Poll,
+
+    locked: bool,
+    next_token: usize,
+    nodes: IndexSet<SocketAddr>,
+    peers: HashMap<Token, Peer<D>>,
+    id_to_token: HashMap<Uuid, Token>,
+    
+    events: Events,
+    received: Vec<Message<D>>,
+}
+
+impl<M> TcpGroup<M>
+where M: Serialize + for<'de> Deserialize<'de> {
+    pub fn new(local_addr: SocketAddr) -> Self {
+        let local_id = Uuid::new_v4();
+        let poll = Poll::new().expect("Failed to create Poll instance");
+
+        let mut listener = create_listener(local_addr)
+            .expect("Failed to bind listener {local_addr}");
+        poll.registry().register(&mut listener, Token(0), Interest::READABLE)
+            .expect("Failed to register listener {local_addr}");
+        println!("Listening on {local_addr} ({local_id})");
+
+        Self {
+            local_id,
+            local_addr,
+            listener,
+            poll,
+            nodes: indexset![local_addr],
+            locked: false,
+            next_token: 0,
+            peers: HashMap::new(),
+            id_to_token: HashMap::new(),
+            events: Events::with_capacity(1024),
+            received: Vec::new(),
+        }
+    }
+
+    pub fn local_id(&self) -> Uuid {
+        self.local_id
+    }
+
+    pub fn peer_id(&self, addr: SocketAddr) -> Option<Uuid> {
+        let peer = self.peers.values().find(|peer| peer.addr == addr)?;
+        let PeerState::Connected(id) = &peer.state else { return None };
+        Some(*id)
+    }
+
+
+    pub fn add_node(&mut self, node_addr: SocketAddr) {
+        if self.locked { return }
+
+        self.init_node_stream(node_addr, None);
+    }
+
+    pub fn add_nodes(&mut self, node_addrs: impl Iterator<Item=SocketAddr>) {
+        if self.locked { return }
+
+        for addr in node_addrs {
+            self.add_node(addr);
+        }
+    }
+
+    pub fn lock(&mut self) {
+        self.locked = true;
+    }
+
+
+    pub fn poll(&mut self) {
+        self.poll_with_timeout(Duration::MAX);
+    }
+
+    pub fn poll_nonblocking(&mut self) {
+        self.poll_with_timeout(Duration::ZERO);
+    }
+
+    pub fn poll_with_timeout(&mut self, timeout: Duration) {
+        self.poll.poll(&mut self.events, Some(timeout)).expect("Failed to poll for events");
+
+        let events = self.events.iter().cloned().collect::<Vec<_>>();
+
+        for event in events {
+            match event.token() {
+                Token(0) => {
+                    let Ok((stream, addr)) = self.listener.accept() else { continue };
+                    if self.locked && !self.nodes.contains(&addr) {
+                        println!("Rejected connection from {}", addr);
+                        continue
+                    }
+                    match self.init_node_stream(addr, Some(stream)) {
+                        None => {
+                            println!("Failed to accept connection from node {}", addr);
+                        },
+                        Some(_) => {
+                            println!("Accepted connection from node {}", addr);
+                        }
+                    };
+                },
+                token => {
+                    let Some(peer) = self.peers.get(&token) else { continue };
+                    if let PeerState::Connecting = peer.state {
+                        // step 3. wait for writable
+                        if !event.is_writable() { continue }
+
+                        // step 4. check for errors
+                        match peer.stream.take_error() {
+                            Ok(None) => {
+                                // step 5. check for address
+                                if let Err(e) = peer.stream.peer_addr() {
+                                    println!("Failed to validate address of {}: {e}", peer.addr);
+                                    continue
+                                }
+
+                                // step 6. stream is connected
+                                self.handshake(token);
+                            }
+                            Ok(Some(e)) | Err(e)=> {
+                                println!("Got error connecting to {}: {e}", peer.addr);
+                                let Some(peer) = self.peers.get_mut(&token) else { continue };
+                                peer.state = PeerState::Failed(e);
+                                continue
+                            },
+                        }
+                    }
+
+                    let Some(peer) = self.peers.get(&token) else { continue };
+                    match &peer.state {
+                        PeerState::Closed => {
+                            println!("Can not process event from {}, connection is closed.", peer.addr);
+                            continue
+                        }
+                        PeerState::Failed(e) => {
+                            println!("Can not process event from {}, connection failed: {e}", peer.addr);
+                            continue
+                        }
+                        _ => {}
+                    }
+
+                    if event.is_writable() {
+                        loop {
+                            let Some(peer) = self.peers.get_mut(&token) else { break };
+                            let Some(msg) = peer.send_buffer.pop_front() else { break };
+                            let success = self.write_stream(token, msg, true);
+                            if !success { break }
+                        }
+                    }
+
+                    if event.is_readable() {
+                        self.read_stream(token);
+                    }
+                }
+            };
+        }
+    }
+
+
+    pub fn send(&mut self, dest: Uuid, data: M) -> bool {
+        let Some(&token) = self.id_to_token.get(&dest) else { return false };
+        let message = ControlMessage::Data { data };
+        self.write_stream(token, message, false)
+    }
+
+    pub fn read(&mut self) -> impl Iterator<Item=Message<M>> {
+        self.received.drain(..)
+    }
+
+
+    fn next_token(&mut self) -> Token {
+        self.next_token += 1;
+        Token(self.next_token)
+    }
+
+    fn init_node_stream(
+        &mut self,
+        addr: SocketAddr,
+        stream: Option<TcpStream>,
+    ) -> Option<Token> {
+        if addr == self.local_addr { return None }
+        
+        self.nodes.insert(addr);
+
+        if let Some(peer_uuid) = self.peer_id(addr) {
+            let is_incoming = stream.is_some();
+            if is_incoming {
+                if self.local_addr > addr {
+                    println!("Crossed connection: Dropping incoming from {}", addr);
+                    return None;
+                } else {
+                    println!("Crossed connection: Dropping outgoing to {}", addr);
+                    let token = self.id_to_token.remove(&peer_uuid).unwrap();
+                    let mut old_peer = self.peers.remove(&token).unwrap();
+                    let _ = self.poll.registry().deregister(&mut old_peer.stream);
+                }
+            } else {
+                return None;
+            }
+        }
+
+        // step 1. create the TcpStream
+        let mut stream = match stream {
+            Some(stream) => stream,
+            None => {
+                println!("Connecting to node {}", addr);
+                connect_stream(self.local_addr, addr)
+                    .unwrap_or_else(|e| panic!("Failed to connect {} with peer {}: {}", self.local_addr, addr, e))
+            }
+        };
+
+        // step 2. register stream with writable interest
+        let token = self.next_token();
+        self.poll.registry()
+            .register(&mut stream, token, Interest::READABLE | Interest::WRITABLE)
+            .expect(format!("Failed to register node {}", addr).as_str());
+
+        self.peers.insert(token, Peer {
+            state: PeerState::Connecting,
+            stream,
+            addr,
+            send_buffer: VecDeque::new(),
+            read_buffer: Vec::new(),
+        });
+
+        Some(token)
+    }
+
+    fn handshake(&mut self, token: Token) {
+        let Some(peer) = self.peers.get_mut(&token) else { return };
+        peer.state = PeerState::Handshaking;
+
+        println!("Sending handshake to {}", peer.addr);
+        
+        let message = ControlMessage::Handshake {
+            sender_id: self.local_id,
+            requires_response: true
+        };
+        self.write_stream(token, message, true);
+    }
+
+    fn read_stream(&mut self, token: Token) {                
+        let mut buf = [0u8; 4096];
+        loop {
+            let Some(peer) = self.peers.get_mut(&token) else { return };
+            match peer.stream.read(&mut buf) {
+                // no more bytes to read, wait next poll
+                Err(e) if e.kind() == ErrorKind::WouldBlock => { return }
+                // failed to read
+                Err(e) => {
+                    println!("Error reading message from {}: {}", peer.addr, e);
+                    return
+                }
+                // socket closed
+                Ok(0) => {
+                    let peer = self.peers.remove(&token).unwrap();
+                    if let Some(peer_id) = peer.id() {
+                        println!("Closed connection with {} ({})", peer_id, peer.addr);
+                        self.id_to_token.remove(&peer_id);
+                    } else {
+                        println!("Closed connection with {}", peer.addr);
+                    }
+                    return;
+                }
+                // read n bytes
+                Ok(n) => {
+                    // println!("Received {n} bytes from {} ({})", peer.addr, peer.id_fmt());
+                    peer.read_buffer.extend_from_slice(&buf[..n]);
+                    
+                    // process received messages
+                    loop {
+                        let Some(peer) = self.peers.get_mut(&token) else { return };
+                        // search for message end (byte 0)
+                        let Some(sep_pos) = peer.read_buffer.iter().position(|&b| b == 0) else { break };
+                        let mut msg_bytes = peer.read_buffer.drain(..=sep_pos).collect::<Vec<_>>();
+                        msg_bytes.pop(); // pop separator
+                        if msg_bytes.is_empty() { continue }
+
+                        // println!("Received message from {} ({}) ({} bytes).", peer.addr, peer.id_fmt(), msg_bytes.len());
+                        
+                        let message: ControlMessage<M> = match serde_json::from_slice(&msg_bytes) {
+                            Ok(message) => message,
+                            Err(e) => {
+                                println!("Error deserializing message from {}: {e}", peer.addr);
+                                continue;
+                            }
+                        };
+                        self.received_message(token, message);
+                    }
+
+                }
+            }
+        }
+    }
+
+    fn write_stream(
+        &mut self,
+        token: Token,
+        message: ControlMessage<M>,
+        push_front: bool,
+    ) -> bool {
+        let mut bytes = serde_json::to_vec(&message)
+            .expect("Failed to serialize message");
+        // append byte 0 separator
+        bytes.push(0);
+
+        let Some(peer) = self.peers.get_mut(&token) else { return false };
+
+        match peer.stream.write_all(&bytes) {
+            Ok(_) => {
+                // let json = String::from_utf8_lossy(&bytes[..bytes.len() - 1]);
+                // println!("Message sent to node {} ({}): {}", peer.addr, peer.id_fmt(), json);
+            },
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                println!("Stream to node {} is not ready for writing, message enqueued", peer.addr);
+
+                if push_front {
+                    peer.send_buffer.push_front(message);
+                } else {
+                    peer.send_buffer.push_back(message);
+                }
+                return false;
+            },
+            Err(e) => {
+                eprintln!("Failed to write to stream for node {}: {e}", peer.addr);
+                return false;
+            }
+        };
+
+        true
+    }
+
+    fn received_message(&mut self, token: Token, message: ControlMessage<M>) {
+        let Some(peer) = self.peers.get_mut(&token) else { return };
+        let peer_addr = peer.addr;
+
+        match message {
+            ControlMessage::Handshake { sender_id, requires_response } => {
+                let prev_id = match peer.state {
+                    PeerState::Connected(prev_id) => {
+                        self.id_to_token.remove(&prev_id);
+                        Some(prev_id)
+                    }
+                    _ => { None }
+                };
+                peer.state = PeerState::Connected(sender_id);
+                self.id_to_token.insert(sender_id, token);
+
+                if prev_id != Some(sender_id) {
+                    println!("Established connection with {peer_addr} ({})", peer.id_fmt());
+                } 
+
+                if requires_response {
+                    let message = ControlMessage::Handshake {
+                        sender_id: self.local_id,
+                        requires_response: false
+                    };
+                    self.write_stream(token, message, true);
+                }
+            },
+            ControlMessage::Data { data } => {
+                let Some(sender) = self.peer_id(peer_addr) else {
+                    // needs to handshake first
+                    println!("Received message from {peer_addr} before handshake.");
+                    return
+                };
+                self.received.push(Message { sender, value: data });
+            }
+        }
+    }
+}
