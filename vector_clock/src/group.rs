@@ -11,7 +11,7 @@ use uuid::Uuid;
 use serde::{Deserialize, Serialize};
 
 
-// Helper to create a Mio TcpListener with port reuse enabled
+/// Helper to create a Mio TcpListener with port reuse enabled
 fn create_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let domain = Domain::for_address(addr);
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
@@ -26,7 +26,7 @@ fn create_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     Ok(TcpListener::from_std(std_listener))
 }
 
-// Helper to create an outbound Mio TcpStream originating from the listening port
+/// Helper to create an outbound Mio TcpStream originating from the listening port
 fn connect_stream(local_addr: SocketAddr, peer_addr: SocketAddr) -> std::io::Result<TcpStream> {
     let domain = Domain::for_address(local_addr);
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
@@ -40,6 +40,7 @@ fn connect_stream(local_addr: SocketAddr, peer_addr: SocketAddr) -> std::io::Res
     let std_stream: std::net::TcpStream = socket.into();
     Ok(TcpStream::from_std(std_stream))
 }
+
 
 /// Defines the state of the connection with a peer
 #[derive(Debug, Default)]
@@ -92,30 +93,47 @@ pub struct Message<D> {
     pub value: D,
 }
 
+/// Internal message that is used by the `TcpGroup` struct for P2P communication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ControlMessage<D> {
+    /// Handshake message
     Handshake {
+        /// The UUID of the sender
         sender_id: Uuid,
+        /// Whether the receiver should send a response handshake
         requires_response: bool,
     },
+    /// Generic exchanged data
     Data { data: D },
 }
 
+/// A node in a P2P communication group.
 #[derive(Debug)]
 pub struct TcpGroup<D> {
+    /// The randomly generated id of the local node
     local_id: Uuid,
+    /// The socket address of the local node
     local_addr: SocketAddr,
+    /// The listener for incoming connections
     listener: TcpListener,
+    /// The [mio] poll instance
     poll: Poll,
-
-    locked: bool,
+    /// The next token to use in the poller registry
     next_token: usize,
+
+    /// Whether this group should accept new connections
+    locked: bool,
+    /// The set of known nodes in the group
     nodes: IndexSet<SocketAddr>,
+    /// The registered peers in the group
     peers: HashMap<Token, Peer<D>>,
+    /// Maps peer UUIDs to their respective polling tokens
     id_to_token: HashMap<Uuid, Token>,
     
+    /// Event buffer used in polling
     events: Events,
+    /// The ready-to-read messages received from peers
     received: Vec<Message<D>>,
 }
 
@@ -176,14 +194,29 @@ where M: Serialize + for<'de> Deserialize<'de> {
     }
 
 
+    /// Sends `data` to node with id `dest`.
+    pub fn send(&mut self, dest: Uuid, data: M) -> bool {
+        let Some(&token) = self.id_to_token.get(&dest) else { return false };
+        let message = ControlMessage::Data { data };
+        self.write_stream(token, message, false)
+    }
+
+    /// Consumes and returns all received messages
+    pub fn read(&mut self) -> impl Iterator<Item=Message<M>> {
+        self.received.drain(..)
+    }
+
+    /// Waits until at least one IO event is processed.
     pub fn poll(&mut self) {
         self.poll_with_timeout(Duration::MAX);
     }
 
+    /// Processes pending IO events and immediately returns.
     pub fn poll_nonblocking(&mut self) {
         self.poll_with_timeout(Duration::ZERO);
     }
 
+    /// Waits until at least one IO event is processed or `timeout` has elapsed.
     pub fn poll_with_timeout(&mut self, timeout: Duration) {
         self.poll.poll(&mut self.events, Some(timeout)).expect("Failed to poll for events");
 
@@ -264,22 +297,14 @@ where M: Serialize + for<'de> Deserialize<'de> {
     }
 
 
-    pub fn send(&mut self, dest: Uuid, data: M) -> bool {
-        let Some(&token) = self.id_to_token.get(&dest) else { return false };
-        let message = ControlMessage::Data { data };
-        self.write_stream(token, message, false)
-    }
-
-    pub fn read(&mut self) -> impl Iterator<Item=Message<M>> {
-        self.received.drain(..)
-    }
-
-
+    /// Generates the next available token for the poller.
     fn next_token(&mut self) -> Token {
         self.next_token += 1;
         Token(self.next_token)
     }
 
+    /// Initializes the connection with peer `addr`.
+    /// If `stream` is `None`, an outgoing stream is created.
     fn init_node_stream(
         &mut self,
         addr: SocketAddr,
@@ -289,19 +314,28 @@ where M: Serialize + for<'de> Deserialize<'de> {
         
         self.nodes.insert(addr);
 
+        // A connection with `addr` already exists
         if let Some(peer_uuid) = self.peer_id(addr) {
             let is_incoming = stream.is_some();
+            // possibly, the nodes have two simultaneous connections (A -> B and B -> A).
+            //
+            // tie-breaker rule:
+            // the node with the lowest address drops the outgoing connection;
+            // the node with the highest address drops the incoming connection.
             if is_incoming {
                 if self.local_addr > addr {
                     println!("Crossed connection: Dropping incoming from {}", addr);
                     return None;
-                } else {
+                }
+                else {
                     println!("Crossed connection: Dropping outgoing to {}", addr);
                     let token = self.id_to_token.remove(&peer_uuid).unwrap();
                     let mut old_peer = self.peers.remove(&token).unwrap();
                     let _ = self.poll.registry().deregister(&mut old_peer.stream);
                 }
-            } else {
+            }
+            // outgoing connection already exists, do nothing
+            else {
                 return None;
             }
         }
