@@ -35,7 +35,15 @@ fn connect_stream(local_addr: SocketAddr, peer_addr: SocketAddr) -> std::io::Res
     socket.set_reuse_port(true)?;
     socket.set_nonblocking(true)?;
     let _ = socket.bind(&local_addr.into());
-    let _ = socket.connect(&peer_addr.into());
+    if let Err(e) = socket.connect(&peer_addr.into()) {
+        let is_in_progress =
+            e.raw_os_error() == Some(115)
+            || e.raw_os_error() == Some(36)
+            || e.kind() == ErrorKind::WouldBlock;
+        if !is_in_progress {
+            return Err(e);
+        }
+    }
 
     let std_stream: std::net::TcpStream = socket.into();
     Ok(TcpStream::from_std(std_stream))
@@ -314,14 +322,18 @@ where M: Serialize + for<'de> Deserialize<'de> {
         
         self.nodes.insert(addr);
 
-        // A connection with `addr` already exists
-        if let Some(peer_uuid) = self.peer_id(addr) {
-            let is_incoming = stream.is_some();
+        // Check if a connection with `addr` already exists
+        let mut drop_connection = None;
+        let existing_connection = self.peers.iter()
+            .find(|(_, peer)| peer.addr == addr)
+            .map(|(token, _)| token);
+        if let Some(token) = existing_connection {
             // possibly, the nodes have two simultaneous connections (A -> B and B -> A).
             //
             // tie-breaker rule:
             // the node with the lowest address drops the outgoing connection;
             // the node with the highest address drops the incoming connection.
+            let is_incoming = stream.is_some();
             if is_incoming {
                 if self.local_addr > addr {
                     println!("Crossed connection: Dropping incoming from {}", addr);
@@ -329,9 +341,7 @@ where M: Serialize + for<'de> Deserialize<'de> {
                 }
                 else {
                     println!("Crossed connection: Dropping outgoing to {}", addr);
-                    let token = self.id_to_token.remove(&peer_uuid).unwrap();
-                    let mut old_peer = self.peers.remove(&token).unwrap();
-                    let _ = self.poll.registry().deregister(&mut old_peer.stream);
+                    drop_connection = Some(token);
                 }
             }
             // outgoing connection already exists, do nothing
@@ -340,13 +350,28 @@ where M: Serialize + for<'de> Deserialize<'de> {
             }
         }
 
+        if let Some(&token) = drop_connection {
+            let Some(peer) = self.peers.get_mut(&token) else { return None };
+
+            if let Some(peer_uuid) = peer.id() {
+                self.id_to_token.remove(&peer_uuid).unwrap();
+            }
+            let _ = self.poll.registry().deregister(&mut peer.stream);
+            self.peers.remove(&token);
+        }
+
         // step 1. create the TcpStream
         let mut stream = match stream {
             Some(stream) => stream,
             None => {
                 println!("Connecting to node {}", addr);
-                connect_stream(self.local_addr, addr)
-                    .unwrap_or_else(|e| panic!("Failed to connect {} with peer {}: {}", self.local_addr, addr, e))
+                match connect_stream(self.local_addr, addr) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        println!("Failed to connect {} with peer {}: {}", self.local_addr, addr, e);
+                        return None;
+                    }
+                }
             }
         };
 
@@ -507,6 +532,112 @@ where M: Serialize + for<'de> Deserialize<'de> {
                 };
                 self.received.push(Message { sender, value: data });
             }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, thread::sleep, time::Duration};
+    use crate::group::TcpGroup;
+
+    fn poll_all<'a>(nodes: &mut [&'a mut TcpGroup<u32>], rep: usize) {
+        for _ in 0..rep {
+            for node in nodes.iter_mut() {
+                node.poll_nonblocking();
+            }
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn single_connection() {
+        let addr1: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:8001".parse().unwrap();
+
+        let mut node1 = TcpGroup::<u32>::new(addr1);
+        let mut node2 = TcpGroup::<u32>::new(addr2);
+
+        node1.add_node(addr2);
+
+        poll_all(&mut [&mut node1, &mut node2], 5);
+
+        let peer2 = node1.peer_id(addr2).unwrap();
+        let peer1 = node2.peer_id(addr1).unwrap();
+
+        assert_eq!(peer1, node1.local_id);
+        assert_eq!(peer2, node2.local_id);
+    }
+
+    #[test]
+    fn simultaneous_connection() {
+        let addr1: SocketAddr = "127.0.0.1:8002".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:8003".parse().unwrap();
+
+        let mut node1 = TcpGroup::<u32>::new(addr1);
+        let mut node2 = TcpGroup::<u32>::new(addr2);
+
+        node1.add_node(addr2);
+        node2.add_node(addr1);
+
+        poll_all(&mut [&mut node1, &mut node2], 5);
+
+        let peer2 = node1.peer_id(addr2).unwrap();
+        let peer1 = node2.peer_id(addr1).unwrap();
+
+        assert_eq!(peer1, node1.local_id);
+        assert_eq!(peer2, node2.local_id);
+    }
+
+    #[test]
+    fn message_exchange() {
+        let addr1: SocketAddr = "127.0.0.1:8004".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:8005".parse().unwrap();
+
+        let mut node1 = TcpGroup::<u32>::new(addr1);
+        let mut node2 = TcpGroup::<u32>::new(addr2);
+
+        node1.add_node(addr2);
+
+        poll_all(&mut [&mut node1, &mut node2], 5);
+
+        let peer2 = node1.peer_id(addr2).unwrap();
+        node1.send(peer2, 123);
+
+        poll_all(&mut [&mut node1, &mut node2], 50);
+
+        let msgs = node2.read().collect::<Vec<_>>();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].value, 123);
+        assert_eq!(msgs[0].sender, node1.local_id);
+    }
+
+    #[test]
+    fn send_multiple_messages_at_once() {
+        let addr1: SocketAddr = "127.0.0.1:8006".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:8007".parse().unwrap();
+
+        let mut node1 = TcpGroup::<u32>::new(addr1);
+        let mut node2 = TcpGroup::<u32>::new(addr2);
+
+        node1.add_node(addr2);
+
+        poll_all(&mut [&mut node1, &mut node2], 5);
+
+        let peer2 = node1.peer_id(addr2).unwrap();
+
+        for i in 0..10 {
+            node1.send(peer2, i);
+        }
+
+        poll_all(&mut [&mut node1, &mut node2], 50);
+
+        let msgs = node2.read().collect::<Vec<_>>();
+        assert_eq!(msgs.len(), 10);
+        for (i, msg) in msgs.iter().enumerate() {
+            assert_eq!(msg.sender, node1.local_id);
+            assert_eq!(msg.value, i as u32);
         }
     }
 }
