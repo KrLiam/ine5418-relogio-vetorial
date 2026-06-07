@@ -351,13 +351,7 @@ where M: Serialize + for<'de> Deserialize<'de> {
         }
 
         if let Some(&token) = drop_connection {
-            let Some(peer) = self.peers.get_mut(&token) else { return None };
-
-            if let Some(peer_uuid) = peer.id() {
-                self.id_to_token.remove(&peer_uuid).unwrap();
-            }
-            let _ = self.poll.registry().deregister(&mut peer.stream);
-            self.peers.remove(&token);
+            self.remove_node_stream(token, false);
         }
 
         // step 1. create the TcpStream
@@ -392,6 +386,26 @@ where M: Serialize + for<'de> Deserialize<'de> {
         Some(token)
     }
 
+    fn remove_node_stream(&mut self, token: Token, log: bool) {
+        let Some(peer) = self.peers.get_mut(&token) else { return };
+
+        if log {
+            if let Some(peer_id) = peer.id() {
+                println!("Closed connection with {} ({})", peer_id, peer.addr);
+            } else {
+                println!("Closed connection with {}", peer.addr);
+            }
+        }
+
+        if let Some(peer_uuid) = peer.id() {
+            self.id_to_token.remove(&peer_uuid).unwrap();
+        }
+        let _ = self.poll.registry().deregister(&mut peer.stream);
+
+        self.peers.remove(&token);
+    }
+
+    /// Sets the connection associated with `token` to handshake state.
     fn handshake(&mut self, token: Token) {
         let Some(peer) = self.peers.get_mut(&token) else { return };
         peer.state = PeerState::Handshaking;
@@ -419,13 +433,7 @@ where M: Serialize + for<'de> Deserialize<'de> {
                 }
                 // socket closed
                 Ok(0) => {
-                    let peer = self.peers.remove(&token).unwrap();
-                    if let Some(peer_id) = peer.id() {
-                        println!("Closed connection with {} ({})", peer_id, peer.addr);
-                        self.id_to_token.remove(&peer_id);
-                    } else {
-                        println!("Closed connection with {}", peer.addr);
-                    }
+                    self.remove_node_stream(token, true);
                     return;
                 }
                 // read n bytes
