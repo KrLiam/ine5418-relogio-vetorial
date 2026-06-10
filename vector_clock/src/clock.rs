@@ -84,30 +84,28 @@ impl PartialOrd for VectorClock {
             return None;
         }
 
-        let mut result = None;
+        let mut greater = false;
+        let mut less = false;
+        let mut equal = false;
 
         for (self_counter, other_counter) in self.values.iter().zip(other.values.iter()) {
             if self_counter > other_counter {
-                match result {
-                    Some(Ordering::Less) => { return None },
-                    _ => { result = Some(Ordering::Greater) },
-                }
+                greater = true;
             }
             else if self_counter < other_counter {
-                match result {
-                    Some(Ordering::Greater) => { return None },
-                    _ => { result = Some(Ordering::Less) },
-                }
+                less = true;
             }
             else {
-                match result {
-                    None => { result = Some(Ordering::Equal) },
-                    _ => {},
-                }
+                equal = true;
             }
         }
 
-        result
+        match (greater, less, equal) {
+            (true, false, _) => Some(Ordering::Greater),
+            (false, true, _) => Some(Ordering::Less),
+            (false, false, true) => Some(Ordering::Equal),
+            _ => None,
+        }
     }
 }
 
