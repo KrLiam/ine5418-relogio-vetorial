@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
+use std::iter::once;
 use std::time::Duration;
 use std::{collections::HashMap, io::Write};
 use std::net::SocketAddr;
@@ -63,7 +64,7 @@ pub enum PeerState {
 
 /// Stores data about a peer connection
 #[derive(Debug)]
-struct Peer<M> {
+pub struct Peer<M> {
     /// The socket address this peer is bound to
     addr: SocketAddr,
     /// The state of the connection with this peer
@@ -77,6 +78,16 @@ struct Peer<M> {
 }
 
 impl<M> Peer<M> {
+    /// Returns the socket address of this peer.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the state of the connection with this peer.
+    pub fn state(&self) -> &PeerState {
+        &self.state
+    }
+
     /// Returns the UUID of this peer, if connected.
     pub fn id(&self) -> Option<Uuid> {
         match &self.state {
@@ -149,8 +160,12 @@ impl<M> TcpGroup<M>
 where M: Serialize + for<'de> Deserialize<'de> {
     pub fn new(local_addr: SocketAddr) -> Self {
         let local_id = Uuid::new_v4();
-        let poll = Poll::new().expect("Failed to create Poll instance");
+        Self::new_with_id(local_addr, local_id)
+    }
 
+    pub fn new_with_id(local_addr: SocketAddr, local_id: Uuid) -> Self {
+        let poll = Poll::new().expect("Failed to create Poll instance");
+        
         let mut listener = create_listener(local_addr)
             .expect("Failed to bind listener {local_addr}");
         poll.registry().register(&mut listener, Token(0), Interest::READABLE)
@@ -182,13 +197,47 @@ where M: Serialize + for<'de> Deserialize<'de> {
         Some(*id)
     }
 
+    pub fn peers(&self) -> impl Iterator<Item=&Peer<M>> {
+        self.peers.values()
+    }
 
+    pub fn ids(&self) -> impl Iterator<Item=Uuid> {
+        let peers = self.peers.values().filter_map(|peer| peer.id());
+        once(self.local_id).chain(peers)
+    }
+
+    // /// Returns the list of peer ids in ascending order.
+    // pub fn order(&self) -> Vec<Uuid> {
+    //     let mut vec = self.peers()
+    //         .map(|peer| peer.id())
+    //         .filter(|id| id.is_some())
+    //         .map(|id| id.unwrap())
+    //         .collect::<Vec<_>>();
+
+    //     vec.push(self.local_id);
+
+    //     vec.sort();
+
+    //     vec
+    // }
+
+    // /// Returns the index of the local node in the sorted list of group members.
+    // pub fn local_index(&self) -> usize {
+    //     let order = self.order();
+
+    //     order.iter()
+    //         .position(|id| id == &self.local_id)
+    //         .unwrap()
+    // }
+
+    /// Adds a new node to the group.
     pub fn add_node(&mut self, node_addr: SocketAddr) {
         if self.locked { return }
 
         self.init_node_stream(node_addr, None);
     }
 
+    /// Adds multiple nodes to the group.
     pub fn add_nodes(&mut self, node_addrs: impl Iterator<Item=SocketAddr>) {
         if self.locked { return }
 
@@ -197,10 +246,10 @@ where M: Serialize + for<'de> Deserialize<'de> {
         }
     }
 
+    /// Locks the group and prevents new nodes from being added.
     pub fn lock(&mut self) {
         self.locked = true;
     }
-
 
     /// Sends `data` to node with id `dest`.
     pub fn send(&mut self, dest: Uuid, data: M) -> bool {

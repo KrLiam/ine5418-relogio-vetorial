@@ -1,3 +1,8 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::VectorClock;
+
 
 pub trait Command<S> {
     /// Applies the command to the state.
@@ -8,12 +13,46 @@ pub trait Command<S> {
     fn reverse(&self) -> Self;
 }
 
-pub trait HasCommand: Sized {
-    type CommandType: Command<Self>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LogId {
+    pub sender: Uuid,
+    pub number: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry<C> {
+    pub id: LogId,
+    pub timestamp: VectorClock,
+    pub command: C,
+}
+
+pub trait Replicable: Sized {
+    /// The command type that mutates this state.
+    type Command: Command<Self>;
+
+    /// Applies the commands onto the state.
+    fn apply<'s: 'd, 'd>(&'s mut self, delta: impl Iterator<Item=&'d LogEntry<Self::Command>>) {
+        for entry in delta {
+            entry.command.apply(self);
+        }
+    }
+
+    /// Resolves the conflict between local and remote state given the
+    /// divergent local and remote commands.
+    /// 
+    /// At this moment, all commands in `local_delta` are currently applied
+    /// and, in theory, none of the modifications in `remote_delta` are applied.
+    /// 
+    /// Returns a list of commands that replace `local_delta`.
+    fn resolve(
+        &mut self,
+        local_delta: &[LogEntry<Self::Command>],
+        remote_delta: &[LogEntry<Self::Command>]
+    ) -> Vec<LogEntry<Self::Command>>;
 }
 
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Counter {
     pub value: u64
 }
@@ -30,17 +69,38 @@ impl Counter {
         self.value = self.value.saturating_sub(delta);
     }
 }
-impl HasCommand for Counter {
-    type CommandType = CounterCommand;
+impl Replicable for Counter {
+    type Command = CounterCommand;
+    
+    fn resolve(
+        &mut self,
+        local_delta: &[LogEntry<Self::Command>],
+        remote_delta: &[LogEntry<Self::Command>]
+    ) -> Vec<LogEntry<Self::Command>> {
+        // CounterCommand is commutative and associative.
+        //
+        // Simply apply the remote delta onto local state.
+        for entry in remote_delta {
+            entry.command.apply(self);
+        }
+
+        // The resulting log simply contains both deltas.
+        let mut result = local_delta.iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        result.extend(remote_delta.iter().cloned());
+
+        result
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CounterCommand {
     Increment(u64),
     Decrement(u64),
 }
-
 use CounterCommand::*;
+
 
 impl Command<Counter> for CounterCommand {
     fn apply(&self, state: &mut Counter) {
@@ -58,12 +118,8 @@ impl Command<Counter> for CounterCommand {
     }
 }
 
-pub fn f<V: HasCommand>() {
-    let a = <Counter as HasCommand>::CommandType::Increment(1);
-}
 
 /*
-
 pub struct Counter ...
 
 pub struct List ...

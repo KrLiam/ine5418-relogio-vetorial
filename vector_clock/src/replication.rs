@@ -1,0 +1,214 @@
+use std::{fmt::Debug, iter::once, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{VectorClock, group::TcpGroup, log::{LogEntry, LogId, Replicable}};
+
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReplicationData<C> {
+    pub timestamp: VectorClock,
+    pub delta: Vec<LogEntry<C>>,
+}
+
+#[derive(Debug)]
+pub struct Replicated<T>
+where T: Replicable
+{
+    data: T,
+    group: TcpGroup<ReplicationData<T::Command>>,
+    clock: VectorClock,
+    /// Last sent (LS) clock
+    clock_ls: VectorClock,
+    log: Vec<LogEntry<T::Command>>,
+}
+
+impl<T> Replicated<T>
+where
+    T: Replicable + Default + Debug,
+    T::Command: Clone + Serialize + for<'de> Deserialize<'de> + Debug
+{
+    pub fn new(mut group: TcpGroup<ReplicationData<T::Command>>) -> Self {
+        group.lock();
+
+        println!("Init replication with {} members", group.ids().count());
+
+        Self {
+            data: Default::default(),
+            clock: VectorClock::new(group.ids()),
+            clock_ls: VectorClock::new(group.ids()),
+            group,
+            log: vec![]
+        }
+    }
+
+    /// Returns a reference to the group.
+    pub fn group(&self) -> &TcpGroup<ReplicationData<T::Command>> {
+        &self.group
+    }
+
+    /// Returns a reference to the current state.
+    pub fn get(&self) -> &T {
+        &self.data
+    }
+
+    /// Polls the group for incoming messages and processes them.
+    pub fn poll_with_timeout(&mut self, timeout: Duration) {
+        self.group.poll_with_timeout(timeout);
+
+        let messages = self.group.read().collect::<Vec<_>>();
+        for message in messages {
+            self.received_delta(message.sender, message.value);
+        }
+    }
+
+    /// Apply the command to modify the state and produce local changes.
+    pub fn apply(&mut self, command: T::Command) {
+        self.apply_many(once(command));
+    }
+
+    /// Syncs state with all peers.
+    pub fn sync_all(&mut self) {
+        let ids = self.group.ids().collect::<Vec<_>>();
+        for id in ids {
+            if id == self.group.local_id() { continue }
+
+            self.sync_with(id);
+        }
+    }
+
+    /// Syncs state with peer `id`.
+    pub fn sync_with(&mut self, id: Uuid) {
+        self.send(id);
+    }
+
+    /// Apply the commands to modify the state and produce local changes.
+    pub fn apply_many(&mut self, commands: impl Iterator<Item=T::Command>) {
+        let local_id = self.group.local_id();
+
+        for command in commands {
+            self.clock.increment(local_id);
+
+            println!("Applying command {:?}, timestamp {}", command, self.clock);
+
+            let entry = LogEntry {
+                id: LogId {
+                    sender: self.group.local_id(),
+                    number: self.clock.get(&local_id),
+                },
+                timestamp: self.clock.clone(),
+                command,
+            };
+            
+            self.data.apply(once(&entry));
+            self.log.push(entry);
+        }
+
+        println!("State: {:?}", self.data);
+    }
+
+    fn received_delta(&mut self, sender: Uuid, msg: ReplicationData<T::Command>) {
+        let _prev_clock = self.clock.clone();
+
+        // FIX should filter out log entries with an id that is already in the log
+        if self.clock < msg.timestamp {
+            let n = msg.delta.len();
+
+            // apply delta to state
+            self.data.apply(msg.delta.iter());
+
+            // update local clock
+            self.clock.merge(&msg.timestamp);
+            self.clock.increment(self.group.local_id());
+
+            // update log
+            for entry in msg.delta {
+                self.log.push(LogEntry {
+                    id: entry.id,
+                    timestamp: self.clock.clone(),
+                    command: entry.command
+                });
+            }
+
+            println!("Applied {} commands from {}, timestamp now is {}", n, sender, self.clock);
+            println!("State: {:?}", self.data);
+            // println!("Log: {:?}", self.log);
+
+            return
+        }
+
+        // conflict detected
+        if !(self.clock < msg.timestamp) && !(msg.timestamp < self.clock) {
+            // identify divergence point
+            let divergence_timestamp = self.clock.common_ancestor(&msg.timestamp).unwrap();
+
+            println!("Received conflicting delta, local={}, remote={}, ancestor={}", self.clock, msg.timestamp, divergence_timestamp);
+            
+            // get divergent local state
+            let i = self.log.iter()
+                .position(|entry| divergence_timestamp < entry.timestamp)
+                .unwrap_or(0);
+            let local_delta: &[LogEntry<T::Command>] = &self.log[i..];
+
+            // get divergent remote state
+            let remote_delta: Vec<LogEntry<T::Command>> = msg.delta
+                .into_iter()
+                .map(|entry| LogEntry {
+                    id: entry.id,
+                    timestamp: msg.timestamp.clone(), // FIX might be best to preserve this timestamp
+                    command: entry.command
+                })
+                .collect::<Vec<_>>();
+            
+            println!("local_delta=[{:?}]\nremote_delta=[{:?}]", local_delta, remote_delta);
+
+            // resolve conflict, update state and get merged log entries.
+            let merged_delta = self.data.resolve(local_delta, &remote_delta);
+            
+            // update local clock
+            self.clock.merge(&msg.timestamp);
+            self.clock.increment(self.group.local_id());
+            println!("Clock now is {}", self.clock);
+
+            // update clock_lu
+            
+            // update log
+            println!("Resulted in {} merged commands.", merged_delta.len());
+            self.log.drain(i..);
+            for mut entry in merged_delta {
+                entry.timestamp = self.clock.clone();
+                self.log.push(entry);
+            }
+
+            println!("State: {:?}", self.data);
+            // println!("Log: {:?}", self.log);
+
+            // notify sender
+            self.send(sender);
+        }
+    }
+
+    fn send(&mut self, id: Uuid) {
+        let local_id = self.group.local_id();
+        self.clock.increment(local_id);
+
+        let last_sent = self.clock_ls.get(&id);
+
+        let mut delta = vec![];
+        for entry in &self.log {
+            if last_sent < entry.timestamp.get(&local_id) {
+                delta.push(entry.clone());
+            }
+        }
+        println!("Sending delta since {} (now is {}) to {}, got {} commands", last_sent, self.clock.get(&local_id), id, delta.len());
+
+        let data = ReplicationData {
+            timestamp: self.clock.clone(),
+            delta,
+        };
+        self.group.send(id, data);
+
+        self.clock_ls.set(id, self.clock.get(&local_id));
+    }
+}

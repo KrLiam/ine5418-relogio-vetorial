@@ -1,12 +1,13 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap, fmt::Display};
 
 use serde::{Deserialize, Serialize};
-use wincode::{SchemaRead, SchemaWrite, WriteError, io::Writer};
+use uuid::Uuid;
+use wincode::{SchemaRead, SchemaWrite};
 
 
-#[derive(Debug, Clone, PartialEq, PartialOrd, Serialize, Deserialize, SchemaWrite, SchemaRead)]
+#[derive(Debug, Clone, Default, PartialEq, PartialOrd, Serialize, Deserialize, SchemaWrite, SchemaRead)]
 #[serde(transparent)]
-pub struct Counter {
+struct Counter {
     pub version: u64
 }
 
@@ -16,41 +17,52 @@ impl Counter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SchemaWrite, SchemaRead)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct VectorClock {
-    pub values: Vec<Counter>,
+    values: HashMap<Uuid, Counter>,
 }
 
 impl VectorClock {
-    pub fn new(n: usize) -> VectorClock {
-        let mut values = Vec::with_capacity(n);
-        for _ in 0..n {
-            values.push(Counter::new());
+    pub fn new(ids: impl Iterator<Item=Uuid>) -> VectorClock {
+        let mut values = HashMap::new();
+        for id in ids {
+            values.insert(id, Counter::new());
         }
         Self { values }
     }
 
-    pub fn increment(&mut self, index: usize) {
-        self.values[index].version += 1;
+    pub fn get(&self, id: &Uuid) -> u64 {
+        self.values.get(id).map(|c| c.version).unwrap_or(0)
+    }
+
+    pub fn set(&mut self, id: Uuid, version: u64) {
+        let counter = self.values.entry(id).or_default();
+        counter.version = version;
+    }
+
+    pub fn increment(&mut self, id: Uuid) {
+        let counter = self.values.entry(id).or_default();
+        counter.version += 1;
     }
 
     pub fn merge(&mut self, other: &VectorClock) {
-        if self.values.len() != other.values.len() {
-            return;
-        }
-        for (i, counter) in other.values.iter().enumerate() {
-            self.values[i].version = self.values[i].version.max(counter.version);
+        for (id, counter) in other.values.iter() {
+            let entry = self.values.entry(*id)
+                .or_insert(Counter::new());
+            entry.version = entry.version.max(counter.version);
         }
     }
 
     pub fn common_ancestor(&self, other: &VectorClock) -> Option<VectorClock> {
-        if self.values.len() != other.values.len() {
-            return None;
-        }
-        let mut result = VectorClock::new(self.values.len());
-        for (i, counter) in other.values.iter().enumerate() {
-            result.values[i].version = self.values[i].version.min(counter.version);
+        let mut result = VectorClock::new(std::iter::empty());
+        for (id, self_counter) in &self.values {
+            if let Some(other_counter) = other.values.get(id) {
+                let min_v = self_counter.version.min(other_counter.version);
+                if min_v > 0 {
+                    result.values.insert(*id, Counter { version: min_v });
+                }
+            }
         }
         Some(result)
     }
@@ -63,85 +75,100 @@ impl VectorClock {
         serde_json::from_str(json).ok()
     }
 
-    pub fn bin_into(&self, w: impl Writer) -> Result<(), WriteError> {
-        wincode::serialize_into(w, self)
-    }
+    // pub fn bin_into(&self, w: impl Writer) -> Result<(), WriteError> {
+    //     wincode::serialize_into(w, self)
+    // }
 
-    pub fn bin(&self) -> Option<Vec<u8>> {
-        let mut w = vec![];
-        self.bin_into(&mut w).ok()?;
-        Some(w)
-    }
+    // pub fn bin(&self) -> Option<Vec<u8>> {
+    //     let mut w = vec![];
+    //     self.bin_into(&mut w).ok()?;
+    //     Some(w)
+    // }
 
-    pub fn from_bin(bin: &[u8]) -> Option<VectorClock> {
-        wincode::deserialize(bin).ok()
-    }
+    //pub fn from_bin(bin: &[u8]) -> Option<VectorClock> {
+    //    wincode::deserialize(bin).ok()
+    //}
 }
 
 impl PartialOrd for VectorClock {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        if self.values.len() != other.values.len() {
-            return None;
-        }
-
         let mut greater = false;
         let mut less = false;
-        let mut equal = false;
 
-        for (self_counter, other_counter) in self.values.iter().zip(other.values.iter()) {
-            if self_counter > other_counter {
+        let all_keys = self.values.keys()
+            .chain(other.values.keys());
+
+        for id in all_keys {
+            let self_v = self.values.get(id).map_or(0, |c| c.version);
+            let other_v = other.values.get(id).map_or(0, |c| c.version);
+
+            if self_v > other_v {
                 greater = true;
             }
-            else if self_counter < other_counter {
+            else if self_v < other_v {
                 less = true;
-            }
-            else {
-                equal = true;
             }
         }
 
-        match (greater, less, equal) {
-            (true, false, _) => Some(Ordering::Greater),
-            (false, true, _) => Some(Ordering::Less),
-            (false, false, true) => Some(Ordering::Equal),
-            _ => None,
+        match (greater, less) {
+            (true, false) => Some(Ordering::Greater),
+            (false, true) => Some(Ordering::Less),
+            (false, false) => Some(Ordering::Equal),
+            (true, true) => None,
         }
     }
 }
+
+
+impl Display for VectorClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut v = self.values.iter().collect::<Vec<_>>();
+        v.sort_by_key(|(id, _)| **id);
+
+        let v = v.iter().map(|(_, c)| c.version).collect::<Vec<_>>();
+        let s = serde_json::to_string(&v).unwrap();
+        write!(f, "{}", s)
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn id1() -> Uuid { Uuid::from_u128(1) }
+    fn id2() -> Uuid { Uuid::from_u128(2) }
+    fn id3() -> Uuid { Uuid::from_u128(3) }
+
     #[test]
     fn test_new() {
-        let clock = VectorClock::new(3);
+        let clock = VectorClock::new(vec![id1(), id2(), id3()].into_iter());
         assert_eq!(clock.values.len(), 3);
-        assert_eq!(clock.values[0].version, 0);
-        assert_eq!(clock.values[1].version, 0);
-        assert_eq!(clock.values[2].version, 0);
+        assert_eq!(clock.values.get(&id1()).unwrap().version, 0);
+        assert_eq!(clock.values.get(&id2()).unwrap().version, 0);
+        assert_eq!(clock.values.get(&id3()).unwrap().version, 0);
     }
 
     #[test]
     fn test_eq() {
-        let clock1 = VectorClock::new(3);
-        let mut clock2 = VectorClock::new(3);
+        let clock1 = VectorClock::new(vec![id1(), id2(), id3()].into_iter());
+        let mut clock2 = VectorClock::new(vec![id1(), id2(), id3()].into_iter());
         assert_eq!(clock1, clock2, "equal clocks");
-        clock2.values[0].version += 1;
+        clock2.increment(id1());
         assert_ne!(clock1, clock2, "unequal clocks");
     }
 
     #[test]
     fn test_ord() {
-        let mut clock1 = VectorClock::new(3);
-        let mut clock2 = VectorClock::new(3);
+        let mut clock1 = VectorClock::new(vec![id1(), id2(), id3()].into_iter());
+        let mut clock2 = VectorClock::new(vec![id1(), id2(), id3()].into_iter());
 
         assert_eq!(true, clock1 <= clock2, "<= when equal");
         assert_eq!(true, clock1 >= clock2, ">= when equal");
         assert_eq!(false, clock1 < clock2, "< when equal");
         assert_eq!(false, clock1 > clock2, "> when equal");
 
-        clock2.values[0].version += 1; // [0, 0, 0] [1, 0, 0]
+        clock2.increment(id1()); // clock1: [0,0,0], clock2: [1,0,0]
         assert_eq!(true, clock1 < clock2, "< when clock2 is greater");
         assert_eq!(false, clock1 > clock2, "> when clock2 is greater");
         assert_eq!(true, clock1 <= clock2, "<= when clock2 is greater");
@@ -151,7 +178,7 @@ mod tests {
         assert_eq!(false, clock2 <= clock1, "<= when clock2 is greater");
         assert_eq!(true, clock2 >= clock1, ">= when clock2 is greater");
 
-        clock1.values[1].version += 1; // [0, 1, 0] [1, 0, 0]
+        clock1.increment(id2()); // clock1: [0,1,0], clock2: [1,0,0]
         assert_eq!(false, clock1 < clock2, "< when not comparable");
         assert_eq!(false, clock1 > clock2, "> when not comparable");
         assert_eq!(false, clock1 <= clock2, "<= when not comparable");
@@ -161,7 +188,7 @@ mod tests {
         assert_eq!(false, clock2 <= clock1, "<= when not comparable");
         assert_eq!(false, clock2 >= clock1, ">= when not comparable");
 
-        clock1.values[0].version += 1; // [1, 1, 0] [1, 0, 0]
+        clock1.increment(id1()); // clock1: [1,1,0], clock2: [1,0,0]
         assert_eq!(false, clock1 < clock2, "< when clock1 is greater");
         assert_eq!(true, clock1 > clock2, "> when clock1 is greater");
         assert_eq!(false, clock1 <= clock2, "<= when clock1 is greater");
@@ -174,7 +201,7 @@ mod tests {
     
     #[test]
     fn serialize_json() {
-        let clock = VectorClock::new(3);
+        let clock = VectorClock::new(vec![id1(), id2(), id3()].into_iter());
         let json = clock.json().unwrap();
         println!("{json}");
 
@@ -182,14 +209,14 @@ mod tests {
         assert_eq!(clock, clock2);
     }
 
-    #[test]
-    fn serialize_bincode() {
-        let mut clock = VectorClock::new(3);
-        clock.increment(0);
-        clock.increment(2);
+    // #[test]
+    // fn serialize_bincode() {
+    //     let mut clock = VectorClock::new(vec![id1(), id2(), id3()].into_iter());
+    //     clock.increment(&id1());
+    //     clock.increment(&id3());
 
-        let bin = clock.bin().unwrap();
-        let clock2 = VectorClock::from_bin(&bin).unwrap();
-        assert_eq!(clock, clock2);
-    }
+    //     let bin = clock.bin().unwrap();
+    //     let clock2 = VectorClock::from_bin(&bin).unwrap();
+    //     assert_eq!(clock, clock2);
+    // }
 }
