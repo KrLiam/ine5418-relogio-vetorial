@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -25,6 +26,20 @@ pub struct LogEntry<C> {
     pub timestamp: VectorClock,
     pub command: C,
 }
+
+impl<C> Hash for LogEntry<C> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl<C> PartialEq for LogEntry<C> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<C> Eq for LogEntry<C> {}
 
 pub trait Replicable: Sized {
     /// The command type that mutates this state.
@@ -54,7 +69,7 @@ pub trait Replicable: Sized {
 
 #[derive(Debug, Clone, Default)]
 pub struct Counter {
-    pub value: u64
+    pub value: i64
 }
 impl Counter {
     pub fn new() -> Counter {
@@ -62,11 +77,11 @@ impl Counter {
     }
 
     pub fn increment(&mut self, delta: u64) {
-        self.value = self.value.saturating_add(delta);
+        self.value = self.value.saturating_add(delta as i64);
     }
 
     pub fn decrement(&mut self, delta: u64) {
-        self.value = self.value.saturating_sub(delta);
+        self.value = self.value.saturating_sub(delta as i64);
     }
 }
 impl Replicable for Counter {

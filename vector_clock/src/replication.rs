@@ -1,5 +1,6 @@
 use std::{fmt::Debug, iter::once, time::Duration};
 
+use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,7 +22,7 @@ where T: Replicable
     clock: VectorClock,
     /// Last sent (LS) clock
     clock_ls: VectorClock,
-    log: Vec<LogEntry<T::Command>>,
+    log: IndexSet<LogEntry<T::Command>>,
 }
 
 impl<T> Replicated<T>
@@ -39,13 +40,17 @@ where
             clock: VectorClock::new(group.ids()),
             clock_ls: VectorClock::new(group.ids()),
             group,
-            log: vec![]
+            log: IndexSet::new(),
         }
     }
 
     /// Returns a reference to the group.
     pub fn group(&self) -> &TcpGroup<ReplicationData<T::Command>> {
         &self.group
+    }
+
+    pub fn log(&self) -> &IndexSet<LogEntry<T::Command>> {
+        &self.log
     }
 
     /// Returns a reference to the current state.
@@ -102,16 +107,21 @@ where
             };
             
             self.data.apply(once(&entry));
-            self.log.push(entry);
+            self.log.insert(entry);
         }
 
         println!("State: {:?}", self.data);
+        println!("Log: {:?}", self.log.len());
     }
 
-    fn received_delta(&mut self, sender: Uuid, msg: ReplicationData<T::Command>) {
+    fn received_delta(&mut self, sender: Uuid, mut msg: ReplicationData<T::Command>) {
         let _prev_clock = self.clock.clone();
 
-        // FIX should filter out log entries with an id that is already in the log
+        // filter out log entries with an id that is already in the log
+        msg.delta.retain(|entry| !self.log.contains(entry));
+
+        if msg.delta.is_empty() { return }
+
         if self.clock < msg.timestamp {
             let n = msg.delta.len();
 
@@ -124,7 +134,7 @@ where
 
             // update log
             for entry in msg.delta {
-                self.log.push(LogEntry {
+                self.log.insert(LogEntry {
                     id: entry.id,
                     timestamp: self.clock.clone(),
                     command: entry.command
@@ -133,7 +143,7 @@ where
 
             println!("Applied {} commands from {}, timestamp now is {}", n, sender, self.clock);
             println!("State: {:?}", self.data);
-            // println!("Log: {:?}", self.log);
+            println!("Log: {}", self.log.len());
 
             return
         }
@@ -148,8 +158,9 @@ where
             // get divergent local state
             let i = self.log.iter()
                 .position(|entry| divergence_timestamp < entry.timestamp)
-                .unwrap_or(0);
-            let local_delta: &[LogEntry<T::Command>] = &self.log[i..];
+                .unwrap_or(self.log.len());
+            let local_delta: Vec<_> = self.log.iter().skip(i).cloned().collect();
+            let local_delta: &[LogEntry<T::Command>] = &local_delta;
 
             // get divergent remote state
             let remote_delta: Vec<LogEntry<T::Command>> = msg.delta
@@ -161,7 +172,7 @@ where
                 })
                 .collect::<Vec<_>>();
             
-            println!("local_delta=[{:?}]\nremote_delta=[{:?}]", local_delta, remote_delta);
+            println!("local_delta={}, remote_delta={}", local_delta.len(), remote_delta.len());
 
             // resolve conflict, update state and get merged log entries.
             let merged_delta = self.data.resolve(local_delta, &remote_delta);
@@ -178,11 +189,11 @@ where
             self.log.drain(i..);
             for mut entry in merged_delta {
                 entry.timestamp = self.clock.clone();
-                self.log.push(entry);
+                self.log.insert(entry);
             }
 
             println!("State: {:?}", self.data);
-            // println!("Log: {:?}", self.log);
+            println!("Log: {}", self.log.len());
 
             // notify sender
             self.send(sender);
@@ -191,7 +202,6 @@ where
 
     fn send(&mut self, id: Uuid) {
         let local_id = self.group.local_id();
-        self.clock.increment(local_id);
 
         let last_sent = self.clock_ls.get(&id);
 
@@ -201,6 +211,11 @@ where
                 delta.push(entry.clone());
             }
         }
+
+        if delta.is_empty() { return }
+
+        self.clock.increment(local_id);
+
         println!("Sending delta since {} (now is {}) to {}, got {} commands", last_sent, self.clock.get(&local_id), id, delta.len());
 
         let data = ReplicationData {
