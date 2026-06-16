@@ -187,6 +187,11 @@ where M: Serialize + for<'de> Deserialize<'de> {
         }
     }
 
+    /// Returns the address of the local node.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
     /// Returns the id of the local node.
     pub fn local_id(&self) -> Uuid {
         self.local_id
@@ -285,19 +290,29 @@ where M: Serialize + for<'de> Deserialize<'de> {
         for event in events {
             match event.token() {
                 Token(0) => {
-                    let Ok((stream, addr)) = self.listener.accept() else { continue };
-                    if self.locked && !self.nodes.contains(&addr) {
-                        println!("Rejected connection from {}", addr);
-                        continue
-                    }
-                    match self.init_node_stream(addr, Some(stream)) {
-                        None => {
-                            println!("Failed to accept connection from node {}", addr);
-                        },
-                        Some(_) => {
-                            println!("Accepted connection from node {}", addr);
+                    loop {
+                        match self.listener.accept() {
+                            Ok((stream, addr)) => {
+                                if self.locked && !self.nodes.contains(&addr) {
+                                    println!("Rejected connection from {}", addr);
+                                    continue
+                                }
+                                match self.init_node_stream(addr, Some(stream)) {
+                                    None => {
+                                        println!("Failed to accept connection from node {}", addr);
+                                    },
+                                    Some(_) => {
+                                        println!("[{}] Accepted connection from node {}", self.local_addr, addr);
+                                    }
+                                };
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                println!("Error accepting connection: {}", e);
+                                break;
+                            }
                         }
-                    };
+                    }
                 },
                 token => {
                     let Some(peer) = self.peers.get(&token) else { continue };
@@ -425,7 +440,7 @@ where M: Serialize + for<'de> Deserialize<'de> {
         let mut stream = match stream {
             Some(stream) => stream,
             None => {
-                println!("Connecting to node {}", addr);
+                println!("[{}] Connecting to node {}", self.local_addr, addr);
                 match connect_stream(self.local_addr, addr) {
                     Ok(s) => s,
                     Err(e) => {

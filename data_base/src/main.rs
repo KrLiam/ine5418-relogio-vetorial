@@ -2,7 +2,6 @@
 
 use std::{iter::once, net::SocketAddr, time::{Duration, Instant}};
 
-use chrono::Utc;
 use rand::random_range;
 use vector_clock::{group::TcpGroup, replication::Replicated, state::Replicable, types::{Counter, CounterCommand}};
 use clap::Parser;
@@ -45,7 +44,7 @@ fn main() {
 
     let mut t = Instant::now();
     
-    let mut remaining_commands = 30;
+    let mut remaining_commands = 0;
     let interval = 0.1..=0.5;
     let mut wait_time = random_range(interval.clone());
 

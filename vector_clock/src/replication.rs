@@ -256,3 +256,149 @@ where
         self.clock_ls.set(id, self.clock.get(&local_id));
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use std::{fmt::Debug, net::SocketAddr, thread::sleep, time::Duration};
+
+    use serde::{Deserialize, Serialize};
+
+    use crate::{group::TcpGroup, replication::{Replicated, ReplicationData}, state::Replicable, types::{Counter, CounterCommand}};
+
+    fn poll_groups<T>(nodes: &mut Vec<TcpGroup<T>>, rep: usize)
+    where T: Serialize + for<'de> Deserialize<'de>
+    {
+        for _ in 0..rep {
+            for node in nodes.iter_mut() {
+                node.poll_nonblocking();
+            }
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn poll_replicas<'a, T: 'a>(nodes: &mut Vec<Replicated<T>>, rep: usize)
+    where
+        T: Replicable + Debug,
+        T::Command: Debug + Clone + Serialize + for<'de> Deserialize<'de>
+    {
+        for _ in 0..rep {
+            for node in nodes.iter_mut() {
+                node.poll_with_timeout(Duration::ZERO);
+            }
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn init_replicas<T>(addresses: Vec<&'static str>) -> Vec<Replicated<T>>
+    where
+        T: Replicable + Debug,
+        T::Command: Debug + Clone + Serialize + for<'de> Deserialize<'de>
+    {
+        let mut groups: Vec<TcpGroup<ReplicationData<T::Command>>> = vec![];
+        
+        let mut addresses = addresses.iter()
+            .map(|addr| addr.parse::<SocketAddr>().unwrap())
+            .collect::<Vec<_>>();
+
+        addresses.sort();
+    
+        for &addr in &addresses {
+            let group = TcpGroup::new(addr);
+            groups.push(group);
+        }
+
+        poll_groups(&mut groups, 10);
+        
+        for i in 0..addresses.len() {
+            let nodes = addresses.iter().rev().skip(addresses.len() - i - 1).cloned();
+            groups[i].add_nodes(nodes);
+        }
+
+        poll_groups(&mut groups, 10);
+
+        for group in &mut groups {
+            print!("{} | ", group.local_addr());
+            for peer in group.peers() {
+                let c = if peer.id().is_some() { "connected" } else { "not connected" };
+                print!("{}={c}, ", peer.addr());
+            }
+            println!("");
+        }
+        
+        let mut replicas = Vec::new();
+        for group in groups {
+            let relica = Replicated::new(group);
+            replicas.push(relica);
+        }
+
+        replicas
+    }
+
+    #[test]
+    fn simple_sync_3_nodes() {
+        let mut r = init_replicas::<Counter>(vec![
+            "127.0.0.1:8000",
+            "127.0.0.1:8001",
+            "127.0.0.1:8002",
+        ]);
+
+        r[0].apply(CounterCommand::Increment(1));
+        r[0].sync_all();
+
+        poll_replicas(&mut r, 10);
+
+        println!("Results:");
+        for replica in &mut r {
+            let counter = replica.get();
+            println!("[{}] {}", replica.group().local_addr(), counter.value);
+            assert_eq!(counter.value, 1);
+        }
+    }
+
+    #[test]
+    fn conflict_resolution_2_nodes() {
+        let mut r = init_replicas::<Counter>(vec![
+            "127.0.0.1:8000",
+            "127.0.0.1:8001",
+        ]);
+
+        r[0].apply(CounterCommand::Increment(1));
+        r[1].apply(CounterCommand::Increment(2));
+
+        r[0].sync_all();
+
+        poll_replicas(&mut r, 10);
+
+        println!("Results:");
+        for replica in &mut r {
+            let counter = replica.get();
+            println!("[{}] {}", replica.group().local_addr(), counter.value);
+            assert_eq!(counter.value, 3);
+        }
+    }
+
+    #[test]
+    fn conflict_resolution_3_nodes() {
+        let mut r = init_replicas::<Counter>(vec![
+            "127.0.0.1:8000",
+            "127.0.0.1:8001",
+            "127.0.0.1:8002",
+        ]);
+
+        r[0].apply(CounterCommand::Increment(1));
+        r[1].apply(CounterCommand::Increment(2));
+
+        r[0].sync_all();
+        r[1].sync_all();
+
+        poll_replicas(&mut r, 10);
+
+        println!("Results:");
+        for replica in &mut r {
+            let counter = replica.get();
+            println!("[{}] {}", replica.group().local_addr(), counter.value);
+            assert_eq!(counter.value, 3);
+        }
+    }
+}
