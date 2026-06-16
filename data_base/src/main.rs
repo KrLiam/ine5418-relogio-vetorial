@@ -47,7 +47,7 @@ fn main() {
     let node_i = args.local.port() as i64 % 10;
     
     let mut remaining_commands = 100;
-    let mut interval = random_range(0.01..=0.1);
+    let mut interval = random_range(0.01..=0.02);
 
     loop {
         data.poll_with_timeout(Duration::from_millis(1));
@@ -64,8 +64,11 @@ fn main() {
         if remaining_commands == 0 {
             let mut c = Counter::default();
 
-            for entry in data.log() {
-                println!("{} {}, {:?}", entry.id.sender, entry.id.number, entry.command);
+            let log1 = data.log().iter();
+            let log2 = data.log().iter().skip(1);
+            for (entry, next_entry) in log1.zip(log2) {
+                let concurrent = if entry.timestamp <= next_entry.timestamp { "" } else { " [concurrent]" };
+                println!("{} {}, {}{}, {:?}", entry.id.sender, entry.id.number, entry.timestamp, concurrent, entry.command);
                 c.apply(once(entry));
             }
 
