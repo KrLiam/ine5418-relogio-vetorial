@@ -339,6 +339,11 @@ where M: Serialize + for<'de> Deserialize<'de> {
                         _ => {}
                     }
 
+                    if let Ok(Some(error)) = peer.stream.take_error() {
+                        println!("Got error from {}: {error}", peer.addr);
+                        continue
+                    }
+
                     if event.is_writable() {
                         loop {
                             let Some(peer) = self.peers.get_mut(&token) else { break };
@@ -368,7 +373,7 @@ where M: Serialize + for<'de> Deserialize<'de> {
     fn init_node_stream(
         &mut self,
         addr: SocketAddr,
-        stream: Option<TcpStream>,
+        mut stream: Option<TcpStream>,
     ) -> Option<Token> {
         if addr == self.local_addr { return None }
         
@@ -389,7 +394,17 @@ where M: Serialize + for<'de> Deserialize<'de> {
             if is_incoming {
                 if self.local_addr > addr {
                     println!("Crossed connection: Dropping incoming from {}", addr);
-                    return None;
+
+                    stream = None;
+
+                    // if the outgoing connection either failed or is closed, restart it
+                    let peer = self.peers.get(token).unwrap();
+                    if let PeerState::Failed(_) | PeerState::Closed = peer.state {
+                        drop_connection = Some(token);
+                    }
+                    else {
+                        return None;
+                    }
                 }
                 else {
                     println!("Crossed connection: Dropping outgoing to {}", addr);

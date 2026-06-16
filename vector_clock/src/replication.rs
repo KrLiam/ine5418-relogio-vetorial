@@ -28,6 +28,7 @@ where T: Replicable
     /// present the last time `i` sent a message to `j`.
     clock_ls: VectorClock,
     log: IndexSet<LogEntry<T::Command>>,
+    sync_index: usize,
 }
 
 impl<T> Replicated<T>
@@ -36,9 +37,7 @@ where
     T::Command: Clone + Serialize + for<'de> Deserialize<'de> + Debug
 {
     /// Initializes the replicated state with the nodes in `group`.
-    pub fn new(mut group: TcpGroup<ReplicationData<T::Command>>) -> Self {
-        group.lock();
-
+    pub fn new(group: TcpGroup<ReplicationData<T::Command>>) -> Self {
         println!("Init replication with {} members", group.ids().count());
 
         Self {
@@ -47,6 +46,7 @@ where
             clock_ls: VectorClock::new(group.ids()),
             group,
             log: IndexSet::new(),
+            sync_index: 0,
         }
     }
 
@@ -78,6 +78,26 @@ where
     /// Apply the command to modify the state and produce local changes.
     pub fn apply(&mut self, command: T::Command) {
         self.apply_many(once(command));
+    }
+
+    /// Syncs state with one peer. The chosen peers are cycled through.
+    pub fn sync_one(&mut self) {
+        let ids = self.group.ids().collect::<Vec<_>>();
+
+        // only contains the local node
+        if ids.len() == 1 { return }
+        
+        loop {
+            self.sync_index += 1;
+            self.sync_index %= ids.len();
+
+            if let Some(id) = ids.get(self.sync_index) {
+                if id == &self.group.local_id() { continue }
+
+                self.sync_with(*id);
+                break
+            }
+        }
     }
 
     /// Syncs state with all peers.
@@ -159,13 +179,14 @@ where
         // conflict detected
         if !(self.clock < msg.timestamp) && !(msg.timestamp < self.clock) {
             // identify divergence point
-            let divergence_timestamp = self.clock.common_ancestor(&msg.timestamp).unwrap();
+            let local_id = self.group.local_id();
+            let divergence_version = msg.timestamp.get(&local_id);
 
-            println!("Received conflicting delta, local={}, remote={}, ancestor={}", self.clock, msg.timestamp, divergence_timestamp);
+            println!("Received conflicting delta, local={}, remote={}", self.clock, msg.timestamp);
             
             // get divergent local state
             let i = self.log.iter()
-                .position(|entry| divergence_timestamp < entry.timestamp)
+                .position(|entry| divergence_version < entry.timestamp.get(&local_id))
                 .unwrap_or(self.log.len());
             let local_delta: Vec<_> = self.log.iter().skip(i).cloned().collect();
             let local_delta: &[LogEntry<T::Command>] = &local_delta;
@@ -217,7 +238,10 @@ where
             }
         }
 
-        if delta.is_empty() { return }
+        if delta.is_empty() {
+            // println!("Up to date with {}, last sent was {   }, now is {}", last_sent, self.clock.get(&local_id), id);
+            return
+        }
 
         self.clock.increment(local_id);
 

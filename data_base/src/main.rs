@@ -44,21 +44,17 @@ fn main() {
     let mut data = Replicated::<Counter>::new(group);
 
     let mut t = Instant::now();
-    let node_i = args.local.port() as i64 % 10;
     
-    let mut remaining_commands = 100;
-    let mut interval = random_range(0.01..=0.02);
+    let mut remaining_commands = 30;
+    let interval = 0.1..=0.5;
+    let mut wait_time = random_range(interval.clone());
 
     loop {
-        data.poll_with_timeout(Duration::from_millis(1));
-            
-        let time = Utc::now().timestamp() ;
-        let i = time % group_count as i64;
-        if i == node_i {
-            data.sync_all();
-        }
+        data.poll_with_timeout(Duration::from_millis(50));
+        
+        data.sync_one();
 
-        if t.elapsed().as_secs_f32() < interval { continue }
+        if t.elapsed().as_secs_f32() < wait_time { continue }
         t = Instant::now();
 
         if remaining_commands == 0 {
@@ -72,12 +68,14 @@ fn main() {
                 c.apply(once(entry));
             }
 
+            println!("{} total entries.", data.log().iter().count());
+
             println!("Result from logs: {:?}", c);
 
             break
         }
         
-        interval = random_range(0.01..0.1);
+        wait_time = random_range(interval.clone());
 
         if remaining_commands > 0 {
             if rand::random_bool(0.5) {
@@ -88,7 +86,7 @@ fn main() {
             }
             remaining_commands -= 1;
             if remaining_commands == 0 {
-                interval = 3.0;
+                wait_time = 3.0;
             }
         }
     }
