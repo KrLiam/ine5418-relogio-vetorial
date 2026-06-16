@@ -51,11 +51,17 @@ pub trait Replicable: Sized + Default {
     /// The type that implement the Command trait for this type.
     type Command: Command<Self>;
 
+    
     /// Applies the commands onto the state.
     fn apply<'s: 'd, 'd>(&'s mut self, delta: impl Iterator<Item=&'d LogEntry<Self::Command>>) {
         for entry in delta {
-            entry.command.apply(self);
+            self.apply_command(&entry.command);
         }
+    }
+
+    /// Applies the command onto the state.
+    fn apply_command<'s: 'd, 'd>(&'s mut self, command: &Self::Command) {
+        command.apply(self);
     }
 
     /// Resolves the conflict between local and remote state given the
