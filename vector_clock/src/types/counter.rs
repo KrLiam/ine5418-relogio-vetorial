@@ -1,72 +1,11 @@
-use std::hash::{Hash, Hasher};
+//! Replicable counter type.
+
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-use crate::VectorClock;
-
-
-pub trait Command<S> {
-    /// Applies the command to the state.
-    fn apply(&self, state: &mut S);
-
-    /// Returns the command that applies the reverse operation
-    /// of this command.
-    fn reverse(&self) -> Self;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct LogId {
-    pub sender: Uuid,
-    pub number: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LogEntry<C> {
-    pub id: LogId,
-    pub timestamp: VectorClock,
-    pub command: C,
-}
-
-impl<C> Hash for LogEntry<C> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-    }
-}
-
-impl<C> PartialEq for LogEntry<C> {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
-impl<C> Eq for LogEntry<C> {}
-
-pub trait Replicable: Sized {
-    /// The command type that mutates this state.
-    type Command: Command<Self>;
-
-    /// Applies the commands onto the state.
-    fn apply<'s: 'd, 'd>(&'s mut self, delta: impl Iterator<Item=&'d LogEntry<Self::Command>>) {
-        for entry in delta {
-            entry.command.apply(self);
-        }
-    }
-
-    /// Resolves the conflict between local and remote state given the
-    /// divergent local and remote commands.
-    /// 
-    /// At this moment, all commands in `local_delta` are currently applied
-    /// and, in theory, none of the modifications in `remote_delta` are applied.
-    /// 
-    /// Returns a list of commands that replace `local_delta`.
-    fn resolve(
-        &mut self,
-        local_delta: &[LogEntry<Self::Command>],
-        remote_delta: &[LogEntry<Self::Command>]
-    ) -> Vec<LogEntry<Self::Command>>;
-}
+use crate::state::{Command, LogEntry, Replicable};
 
 
+/// A signed integer counter.
 #[derive(Debug, Clone, Default)]
 pub struct Counter {
     pub value: i64
@@ -109,13 +48,13 @@ impl Replicable for Counter {
     }
 }
 
+/// Operations that can be applied to a [Counter].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CounterCommand {
     Increment(u64),
     Decrement(u64),
 }
 use CounterCommand::*;
-
 
 impl Command<Counter> for CounterCommand {
     fn apply(&self, state: &mut Counter) {

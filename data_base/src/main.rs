@@ -4,7 +4,7 @@ use std::{iter::once, net::SocketAddr, time::{Duration, Instant}};
 
 use chrono::Utc;
 use rand::random_range;
-use vector_clock::{group::TcpGroup, log::{Counter, CounterCommand, Replicable}, replication::Replicated};
+use vector_clock::{group::TcpGroup, replication::Replicated, state::Replicable, types::{Counter, CounterCommand}};
 use clap::Parser;
 
 fn parse_addr(s: &str) -> Result<SocketAddr, String> {

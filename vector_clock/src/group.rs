@@ -187,10 +187,12 @@ where M: Serialize + for<'de> Deserialize<'de> {
         }
     }
 
+    /// Returns the id of the local node.
     pub fn local_id(&self) -> Uuid {
         self.local_id
     }
 
+    /// Returns the UUID of the peer with address `addr`.
     pub fn peer_id(&self, addr: SocketAddr) -> Option<Uuid> {
         let peer = self.peers.values().find(|peer| peer.addr == addr)?;
         let PeerState::Connected(id) = &peer.state else { return None };
@@ -201,6 +203,7 @@ where M: Serialize + for<'de> Deserialize<'de> {
         self.peers.values()
     }
 
+    /// Returns the `Uuid`s of all nodes currently in the `Connected` state.
     pub fn ids(&self) -> impl Iterator<Item=Uuid> {
         let peers = self.peers.values().filter_map(|peer| peer.id());
         once(self.local_id).chain(peers)

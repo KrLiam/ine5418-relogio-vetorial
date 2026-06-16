@@ -4,7 +4,7 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{VectorClock, group::TcpGroup, log::{LogEntry, LogId, Replicable}};
+use crate::{clock::VectorClock, group::TcpGroup, state::{LogEntry, LogId, Replicable}};
 
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -13,6 +13,8 @@ pub struct ReplicationData<C> {
     pub delta: Vec<LogEntry<C>>,
 }
 
+/// Replicates `T` with a group of distributed nodes. `T` can be any type
+/// as long as it implements `Replicable`.
 #[derive(Debug)]
 pub struct Replicated<T>
 where T: Replicable
@@ -20,7 +22,10 @@ where T: Replicable
     data: T,
     group: TcpGroup<ReplicationData<T::Command>>,
     clock: VectorClock,
-    /// Last sent (LS) clock
+    /// Last sent (LS) clock.
+    /// 
+    /// For node `i`, entry `clock_ls[j]` stores the version of the local node `clock[i]` 
+    /// present the last time `i` sent a message to `j`.
     clock_ls: VectorClock,
     log: IndexSet<LogEntry<T::Command>>,
 }
@@ -30,6 +35,7 @@ where
     T: Replicable + Default + Debug,
     T::Command: Clone + Serialize + for<'de> Deserialize<'de> + Debug
 {
+    /// Initializes the replicated state with the nodes in `group`.
     pub fn new(mut group: TcpGroup<ReplicationData<T::Command>>) -> Self {
         group.lock();
 
@@ -49,6 +55,7 @@ where
         &self.group
     }
 
+    /// Returns a reference to the log.
     pub fn log(&self) -> &IndexSet<LogEntry<T::Command>> {
         &self.log
     }
@@ -122,6 +129,7 @@ where
 
         if msg.delta.is_empty() { return }
 
+        // compatible, can simply fast forward the local state
         if self.clock < msg.timestamp {
             let n = msg.delta.len();
 
@@ -163,19 +171,12 @@ where
             let local_delta: &[LogEntry<T::Command>] = &local_delta;
 
             // get divergent remote state
-            let remote_delta: Vec<LogEntry<T::Command>> = msg.delta
-                .into_iter()
-                .map(|entry| LogEntry {
-                    id: entry.id,
-                    timestamp: msg.timestamp.clone(), // FIX might be best to preserve this timestamp
-                    command: entry.command
-                })
-                .collect::<Vec<_>>();
+            let remote_delta: &[LogEntry<T::Command>]  = &msg.delta;
             
             println!("local_delta={}, remote_delta={}", local_delta.len(), remote_delta.len());
 
             // resolve conflict, update state and get merged log entries.
-            let merged_delta = self.data.resolve(local_delta, &remote_delta);
+            let merged_delta = self.data.resolve(local_delta, remote_delta);
             
             // update local clock
             self.clock.merge(&msg.timestamp);
@@ -200,11 +201,15 @@ where
         }
     }
 
+    /// Sends a log delta to node `id`.
     fn send(&mut self, id: Uuid) {
         let local_id = self.group.local_id();
 
+        // version of the local counter when last sent to `id`
         let last_sent = self.clock_ls.get(&id);
 
+        // get all log entries which the local node's counter in the timestamp
+        // is greater than the last sent value
         let mut delta = vec![];
         for entry in &self.log {
             if last_sent < entry.timestamp.get(&local_id) {

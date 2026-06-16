@@ -1,0 +1,73 @@
+use std::hash::{Hash, Hasher};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::clock::VectorClock;
+
+/// A type that implements the command pattern for mutating state `S`.
+pub trait Command<S> {
+    /// Applies the command to the state.
+    fn apply(&self, state: &mut S);
+
+    /// Returns the command that applies the reverse operation
+    /// of this command.
+    fn reverse(&self) -> Self;
+}
+
+/// Uniquely identifies a message in the log.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LogId {
+    /// The id of the node that produced the log.
+    pub sender: Uuid,
+    /// The sequence number, usually extracted from the node's clock counter.
+    pub number: u64,
+}
+
+/// An entry in the distributed log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry<C> {
+    pub id: LogId,
+    pub timestamp: VectorClock,
+    pub command: C,
+}
+
+// Log entries are uniquely identified by their `id` member.
+impl<C> Hash for LogEntry<C> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+impl<C> PartialEq for LogEntry<C> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl<C> Eq for LogEntry<C> {}
+
+
+/// A type that implements command operations and
+/// application/conflict resolution logic.
+pub trait Replicable: Sized {
+    /// The type that implement the Command trait for this type.
+    type Command: Command<Self>;
+
+    /// Applies the commands onto the state.
+    fn apply<'s: 'd, 'd>(&'s mut self, delta: impl Iterator<Item=&'d LogEntry<Self::Command>>) {
+        for entry in delta {
+            entry.command.apply(self);
+        }
+    }
+
+    /// Resolves the conflict between local and remote state given the
+    /// divergent local and remote commands.
+    /// 
+    /// At this moment, all commands in `local_delta` are currently applied
+    /// and, in theory, none of the modifications in `remote_delta` are applied.
+    /// 
+    /// Returns a list of commands that replace `local_delta`.
+    fn resolve(
+        &mut self,
+        local_delta: &[LogEntry<Self::Command>],
+        remote_delta: &[LogEntry<Self::Command>]
+    ) -> Vec<LogEntry<Self::Command>>;
+}
