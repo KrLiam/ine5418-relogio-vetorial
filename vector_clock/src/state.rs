@@ -1,4 +1,4 @@
-use std::hash::{Hash, Hasher};
+use std::{cmp::Ordering, hash::{Hash, Hasher}};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -15,7 +15,7 @@ pub trait Command<S> {
 }
 
 /// Uniquely identifies a message in the log.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LogId {
     /// The id of the node that produced the log.
     pub sender: Uuid,
@@ -44,6 +44,12 @@ impl<C> PartialEq for LogEntry<C> {
 }
 impl<C> Eq for LogEntry<C> {}
 
+/// Defines the result of a tie resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TieResult {
+    LocalFirst,
+    RemoteFirst,
+}
 
 /// A type that implements command operations and
 /// application/conflict resolution logic.
@@ -59,9 +65,26 @@ pub trait Replicable: Sized + Default + Clone {
         }
     }
 
+    /// Applies multiple commands onto the state.
+    fn apply_many<'s: 'd, 'd>(&'s mut self, commands: impl Iterator<Item=&'d mut Self::Command>) {
+        for command in commands {
+            command.apply(self);
+        }
+    }
     /// Applies the command onto the state.
-    fn apply<'s: 'd, 'd>(&'s mut self, command: &mut Self::Command) {
+    fn apply(&mut self, command: &mut Self::Command) {
         command.apply(self);
+    }
+
+    /// Resolves a tie between two conflicting log entries.
+    /// 
+    /// By default, the log entry with the lowest id wins (lowest sender id/number).
+    fn resolve_tie(&self, local: &LogEntry<Self::Command>, remote: &LogEntry<Self::Command>) -> TieResult {
+        match local.id.cmp(&remote.id) {
+            Ordering::Greater => TieResult::RemoteFirst,
+            Ordering::Less => TieResult::LocalFirst,
+            Ordering::Equal => panic!("wtf"),
+        }
     }
 
     /// Resolves the conflict between local and remote state given the

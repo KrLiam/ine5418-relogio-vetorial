@@ -6,13 +6,13 @@ use crate::state::{Command, LogEntry, Replicable};
 
 
 /// A signed integer counter.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counter {
     pub value: i64
 }
 impl Counter {
-    pub fn new() -> Counter {
-        Counter { value: 0 }
+    pub fn new(value: i64) -> Counter {
+        Counter { value }
     }
 
     pub fn increment(&mut self, delta: u64) {
