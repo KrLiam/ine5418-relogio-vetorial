@@ -59,12 +59,13 @@ fn main() {
         if remaining_commands == 0 {
             let mut c = Counter::default();
 
-            let log1 = data.log().iter();
-            let log2 = data.log().iter().skip(1);
-            for (entry, next_entry) in log1.zip(log2) {
+            let mut log1 = data.log().iter().cloned().collect::<Vec<_>>();
+            let log2 = data.log().clone();
+
+            for (entry, next_entry) in log1.iter_mut().zip(log2) {
                 let concurrent = if entry.timestamp <= next_entry.timestamp { "" } else { " [concurrent]" };
                 println!("{} {}, {}{}, {:?}", entry.id.sender, entry.id.number, entry.timestamp, concurrent, entry.command);
-                c.apply(once(entry));
+                c.apply_log(once(entry));
             }
 
             println!("{} total entries.", data.log().iter().count());

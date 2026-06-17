@@ -7,7 +7,7 @@ use crate::clock::VectorClock;
 /// A type that implements the command pattern for mutating state `S`.
 pub trait Command<S> {
     /// Applies the command to the state.
-    fn apply(&self, state: &mut S);
+    fn apply(&mut self, state: &mut S);
 
     /// Returns the command that applies the reverse operation
     /// of this command.
@@ -47,20 +47,20 @@ impl<C> Eq for LogEntry<C> {}
 
 /// A type that implements command operations and
 /// application/conflict resolution logic.
-pub trait Replicable: Sized + Default {
+pub trait Replicable: Sized + Default + Clone {
     /// The type that implement the Command trait for this type.
     type Command: Command<Self>;
 
     
-    /// Applies the commands onto the state.
-    fn apply<'s: 'd, 'd>(&'s mut self, delta: impl Iterator<Item=&'d LogEntry<Self::Command>>) {
+    /// Applies the log entries onto the state.
+    fn apply_log<'s: 'd, 'd>(&'s mut self, delta: impl Iterator<Item=&'d mut LogEntry<Self::Command>>) {
         for entry in delta {
-            self.apply_command(&entry.command);
+            self.apply(&mut entry.command);
         }
     }
 
     /// Applies the command onto the state.
-    fn apply_command<'s: 'd, 'd>(&'s mut self, command: &Self::Command) {
+    fn apply<'s: 'd, 'd>(&'s mut self, command: &mut Self::Command) {
         command.apply(self);
     }
 
@@ -73,7 +73,7 @@ pub trait Replicable: Sized + Default {
     /// Returns a list of commands that replace `local_delta`.
     fn resolve(
         &mut self,
-        local_delta: &[LogEntry<Self::Command>],
-        remote_delta: &[LogEntry<Self::Command>]
+        local_delta: &mut [LogEntry<Self::Command>],
+        remote_delta: &mut [LogEntry<Self::Command>]
     ) -> Vec<LogEntry<Self::Command>>;
 }

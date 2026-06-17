@@ -33,7 +33,7 @@ where T: Replicable
 
 impl<T> Replicated<T>
 where
-    T: Replicable + Default + Debug,
+    T: Replicable + Debug,
     T::Command: Clone + Serialize + for<'de> Deserialize<'de> + Debug
 {
     /// Initializes the replicated state with the nodes in `group`.
@@ -124,7 +124,7 @@ where
 
             println!("Applying command {:?}, timestamp {}", command, self.clock);
 
-            let entry = LogEntry {
+            let mut entry = LogEntry {
                 id: LogId {
                     sender: self.group.local_id(),
                     number: self.clock.get(&local_id),
@@ -133,7 +133,7 @@ where
                 command,
             };
             
-            self.data.apply(once(&entry));
+            self.data.apply_log(once(&mut entry));
             self.log.insert(entry);
         }
 
@@ -154,7 +154,7 @@ where
             let n = msg.delta.len();
 
             // apply delta to state
-            self.data.apply(msg.delta.iter());
+            self.data.apply_log(msg.delta.iter_mut());
 
             // update local clock
             self.clock.merge(&msg.timestamp);
@@ -188,11 +188,11 @@ where
             let i = self.log.iter()
                 .position(|entry| divergence_version < entry.timestamp.get(&local_id))
                 .unwrap_or(self.log.len());
-            let local_delta: Vec<_> = self.log.iter().skip(i).cloned().collect();
-            let local_delta: &[LogEntry<T::Command>] = &local_delta;
+            let mut local_delta: Vec<_> = self.log.iter().skip(i).cloned().collect();
+            let local_delta: &mut [LogEntry<T::Command>] = &mut local_delta;
 
             // get divergent remote state
-            let remote_delta: &[LogEntry<T::Command>]  = &msg.delta;
+            let remote_delta: &mut [LogEntry<T::Command>]  = &mut msg.delta;
             
             println!("local_delta={}, remote_delta={}", local_delta.len(), remote_delta.len());
 

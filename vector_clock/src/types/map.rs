@@ -37,16 +37,16 @@ impl<K, V> Deref for Map<K, V> {
 
 impl<K, V> Replicable for Map<K, V>
 where
-    V: Replicable + Clone,
-    K: PartialEq + Eq + Hash + Clone
+    K: PartialEq + Eq + Hash + Clone,
+    V: Replicable,
 {
     type Command = MapCommand<K, V>;
 
     fn resolve(
         &mut self,
-        _local_delta: &[LogEntry<Self::Command>],
-        _remote_delta: &[LogEntry<Self::Command>]
-    ) -> Vec<crate::state::LogEntry<Self::Command>> {
+        _local_delta: &mut [LogEntry<Self::Command>],
+        _remote_delta: &mut [LogEntry<Self::Command>]
+    ) -> Vec<LogEntry<Self::Command>> {
         todo!()
     }
 }
@@ -64,10 +64,10 @@ pub enum MapCommand<K, V: Replicable> {
 
 impl<K, V> Command<Map<K, V>> for MapCommand<K, V>
 where
-    V: Replicable + Clone,
-    K: PartialEq + Eq + Hash + Clone
+    K: PartialEq + Eq + Hash + Clone,
+    V: Replicable,
 {
-    fn apply(&self, state: &mut Map<K, V>) {
+    fn apply(&mut self, state: &mut Map<K, V>) {
         match self {
             MapCommand::Insert(key, value) => {
                 state.value.insert(key.clone(), value.clone());
@@ -150,15 +150,15 @@ use super::*;
     fn commands() {
         let mut map = Map::<i32, Counter>::new();
 
-        map.apply_command(&MapCommand::Insert(0, Counter::new()));
-        map.apply_command(&MapCommand::Insert(1, Counter::new()));
-        map.apply_command(&MapCommand::Insert(2, Counter::new()));
+        map.apply(&mut MapCommand::Insert(0, Counter::new()));
+        map.apply(&mut MapCommand::Insert(1, Counter::new()));
+        map.apply(&mut MapCommand::Insert(2, Counter::new()));
         
-        map.apply_command(&MapCommand::Modify(0, CounterCommand::Increment(5)));
-        map.apply_command(&MapCommand::Modify(0, CounterCommand::Decrement(1)));
-        map.apply_command(&MapCommand::Modify(1, CounterCommand::Increment(3)));
+        map.apply(&mut MapCommand::Modify(0, CounterCommand::Increment(5)));
+        map.apply(&mut MapCommand::Modify(0, CounterCommand::Decrement(1)));
+        map.apply(&mut MapCommand::Modify(1, CounterCommand::Increment(3)));
 
-        map.apply_command(&MapCommand::Remove(2));
+        map.apply(&mut MapCommand::Remove(2));
 
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(&0).unwrap().value, 4);

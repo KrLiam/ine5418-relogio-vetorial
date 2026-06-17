@@ -28,13 +28,13 @@ impl Replicable for Counter {
     
     fn resolve(
         &mut self,
-        local_delta: &[LogEntry<Self::Command>],
-        remote_delta: &[LogEntry<Self::Command>]
+        local_delta: &mut [LogEntry<Self::Command>],
+        remote_delta: &mut [LogEntry<Self::Command>]
     ) -> Vec<LogEntry<Self::Command>> {
         // CounterCommand is commutative and associative.
         //
         // Simply apply the remote delta onto local state.
-        for entry in remote_delta {
+        for entry in remote_delta.iter_mut() {
             entry.command.apply(self);
         }
 
@@ -57,7 +57,7 @@ pub enum CounterCommand {
 use CounterCommand::*;
 
 impl Command<Counter> for CounterCommand {
-    fn apply(&self, state: &mut Counter) {
+    fn apply(&mut self, state: &mut Counter) {
         match self {
             Increment(delta) => { state.increment(*delta); },
             Decrement(delta) => { state.decrement(*delta); }
