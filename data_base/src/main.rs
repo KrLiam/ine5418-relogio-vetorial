@@ -45,7 +45,7 @@ fn main() {
     let mut t = Instant::now();
     
     let mut remaining_commands = 100;
-    let interval = 0.1..=0.5;
+    let interval = 0.01..=0.01;
     let mut wait_time = random_range(interval.clone());
 
     loop {
@@ -78,24 +78,24 @@ fn main() {
         wait_time = random_range(interval.clone());
 
         if remaining_commands > 0 {
-            let chance = random_range(0..10);
-            let action = match chance {
+            let action = match random_range(0..10) {
                 0..2 => "insert",
                 2..8 => "modify",
                 8..=9 => "remove",
                 _ => "insert"
             };
             let key = random_range(0..5);
-            match action {
-                "insert" |
-                "modify" if data.get().get(&key).is_none() => {
+
+            let has_key = data.get().get(&key).is_some();
+            match (action, has_key) {
+                ("insert", _) | ("modify", false) => {
                     let val = random_range(0..=0);
                     data.apply(MapCommand::Insert(key, Counter::new(val)));
                 }
-                "modify" => {
+                ("modify", true) => {
                     data.apply(MapCommand::Modify(key, CounterCommand::Increment(1)));
                 }
-                "remove" => {
+                ("remove", _) => {
                     data.apply(MapCommand::Remove(key));
                 }
                 _ => {}
