@@ -53,9 +53,9 @@ pub enum TieResult {
 
 /// A type that implements command operations and
 /// application/conflict resolution logic.
-pub trait Replicable: Sized + Default + Clone {
+pub trait Replicable: Sized + Default + Clone + Serialize + for<'de> Deserialize<'de> {
     /// The type that implement the Command trait for this type.
-    type Command: Command<Self>;
+    type Command: Command<Self> + Serialize + for<'de2> Deserialize<'de2>;
 
     
     /// Applies the log entries onto the state.

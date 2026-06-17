@@ -34,7 +34,7 @@ where T: Replicable
 impl<T> Replicated<T>
 where
     T: Replicable + Debug,
-    T::Command: Clone + Serialize + for<'de> Deserialize<'de> + Debug
+    T::Command: Clone + Debug
 {
     /// Initializes the replicated state with the nodes in `group`.
     pub fn new(group: TcpGroup<ReplicationData<T::Command>>) -> Self {
@@ -280,7 +280,7 @@ mod tests {
     fn poll_replicas<'a, T: 'a>(nodes: &mut Vec<Replicated<T>>, rep: usize)
     where
         T: Replicable + Debug,
-        T::Command: Debug + Clone + Serialize + for<'de> Deserialize<'de>
+        T::Command: Debug + Clone
     {
         for _ in 0..rep {
             for node in nodes.iter_mut() {
@@ -293,7 +293,7 @@ mod tests {
     fn init_replicas<T>(addresses: Vec<&'static str>) -> Vec<Replicated<T>>
     where
         T: Replicable + Debug,
-        T::Command: Debug + Clone + Serialize + for<'de> Deserialize<'de>
+        T::Command: Debug + Clone
     {
         let mut groups: Vec<TcpGroup<ReplicationData<T::Command>>> = vec![];
         

@@ -5,24 +5,24 @@ use serde::{Deserialize, Serialize};
 use crate::state::{Command, LogEntry, Replicable, TieResult};
 
 
-#[derive(Debug, Clone)]
-pub struct Map<K, V> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Map<K: Hash + Eq, V> {
     value: HashMap<K, V>
 }
-impl<K, V> Map<K, V> {
+impl<K: Hash + Eq, V> Map<K, V> {
     pub fn new() -> Self {
         Self { value: HashMap::new() }
     }
 }
 
-impl<K, V> Default for Map<K, V> {
+impl<K: Hash + Eq, V> Default for Map<K, V> {
     fn default() -> Self {
         Map::new()
     }
 }
 
 // allow for accessing immutable HashMap methods for Map
-impl<K, V> Deref for Map<K, V> {
+impl<K: Hash + Eq, V> Deref for Map<K, V> {
     type Target = HashMap<K, V>;
 
     fn deref(&self) -> &Self::Target {
@@ -37,7 +37,7 @@ impl<K, V> Deref for Map<K, V> {
 
 impl<K, V> Replicable for Map<K, V>
 where
-    K: PartialEq + Eq + Hash + Clone,
+    K: PartialEq + Eq + Hash + Clone + Serialize + for<'de> Deserialize<'de>,
     V: Replicable,
     V::Command: Clone,
 {
@@ -107,7 +107,11 @@ where
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum MapCommand<K, V: Replicable> {
+#[serde(bound(serialize = "K: Serialize", deserialize = "K: Deserialize<'de>"))]
+pub enum MapCommand<K, V>
+where
+    V: Replicable,
+{
     Insert(K, V),
     Remove(K),
     Modify(K, V::Command),
@@ -356,7 +360,6 @@ use super::*;
             }
         }
     }
-    
     #[test]
     fn conflict_resolution_with_different_keys() {
         let id1 = Uuid::from_u128(1);

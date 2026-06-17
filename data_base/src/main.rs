@@ -3,7 +3,7 @@
 use std::{iter::once, net::SocketAddr, time::{Duration, Instant}};
 
 use rand::random_range;
-use vector_clock::{group::TcpGroup, replication::Replicated, state::Replicable, types::{Counter, CounterCommand}};
+use vector_clock::{group::TcpGroup, replication::Replicated, state::Replicable, types::{Counter, CounterCommand, map::{Map, MapCommand}}};
 use clap::Parser;
 
 fn parse_addr(s: &str) -> Result<SocketAddr, String> {
@@ -40,11 +40,11 @@ fn main() {
         }
     }
 
-    let mut data = Replicated::<Counter>::new(group);
+    let mut data = Replicated::<Map<u32, Counter>>::new(group);
 
     let mut t = Instant::now();
     
-    let mut remaining_commands = 0;
+    let mut remaining_commands = 100;
     let interval = 0.1..=0.5;
     let mut wait_time = random_range(interval.clone());
 
@@ -57,7 +57,7 @@ fn main() {
         t = Instant::now();
 
         if remaining_commands == 0 {
-            let mut c = Counter::default();
+            let mut c = Map::<u32, Counter>::default();
 
             let mut log1 = data.log().iter().cloned().collect::<Vec<_>>();
             let log2 = data.log().clone();
@@ -78,11 +78,27 @@ fn main() {
         wait_time = random_range(interval.clone());
 
         if remaining_commands > 0 {
-            if rand::random_bool(0.5) {
-                data.apply(CounterCommand::Increment(1));
-            }
-            else {
-                data.apply(CounterCommand::Decrement(1));
+            let chance = random_range(0..10);
+            let action = match chance {
+                0..2 => "insert",
+                2..8 => "modify",
+                8..=9 => "remove",
+                _ => "insert"
+            };
+            let key = random_range(0..5);
+            match action {
+                "insert" |
+                "modify" if data.get().get(&key).is_none() => {
+                    let val = random_range(0..=0);
+                    data.apply(MapCommand::Insert(key, Counter::new(val)));
+                }
+                "modify" => {
+                    data.apply(MapCommand::Modify(key, CounterCommand::Increment(1)));
+                }
+                "remove" => {
+                    data.apply(MapCommand::Remove(key));
+                }
+                _ => {}
             }
             remaining_commands -= 1;
             if remaining_commands == 0 {

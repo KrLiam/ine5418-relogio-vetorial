@@ -6,7 +6,7 @@ use crate::state::{Command, LogEntry, Replicable};
 
 
 /// A signed integer counter.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counter {
     pub value: i64
 }
