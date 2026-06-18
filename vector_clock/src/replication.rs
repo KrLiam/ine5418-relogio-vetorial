@@ -4,13 +4,21 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{clock::VectorClock, group::TcpGroup, state::{LogEntry, LogId, Replicable}};
+use crate::{clock::VectorClock, group::{TcpGroup, format_id}, state::{LogEntry, LogId, Replicable}};
 
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReplicationData<C> {
     pub timestamp: VectorClock,
     pub delta: Vec<LogEntry<C>>,
+}
+
+pub fn format_delta<T>(entries: &[LogEntry<T>]) -> String {
+    let entries = entries.iter()
+        .map(|e| format!("{} {}", e.id, e.timestamp))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{}]", entries)
 }
 
 /// Replicates `T` with a group of distributed nodes. `T` can be any type
@@ -53,6 +61,14 @@ where
     /// Returns a reference to the group.
     pub fn group(&self) -> &TcpGroup<ReplicationData<T::Command>> {
         &self.group
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.group.local_id()
+    }
+
+    pub fn clock(&self) -> &VectorClock {
+        &self.clock
     }
 
     /// Returns a reference to the log.
@@ -121,9 +137,7 @@ where
 
         for command in commands {
             self.clock.increment(local_id);
-
-            println!("Applying command {:?}, timestamp {}", command, self.clock);
-
+            
             let mut entry = LogEntry {
                 id: LogId {
                     sender: self.group.local_id(),
@@ -132,34 +146,42 @@ where
                 timestamp: self.clock.clone(),
                 command,
             };
+
+            println!("{} | {} applied {} {:?}", format_id(local_id), entry.timestamp, entry.id, entry.command);
             
             self.data.apply_log(once(&mut entry));
             self.log.insert(entry);
         }
 
-        println!("State: {:?}", self.data);
-        println!("Log: {:?}", self.log.len());
+        // println!("State: {:?}", self.data);
+        // println!("Log: {:?}", self.log.len());
     }
 
     fn received_delta(&mut self, sender: Uuid, mut msg: ReplicationData<T::Command>) {
         let _prev_clock = self.clock.clone();
 
+        let local_id = self.group.local_id();
+        println!("{} | {} received from {} {} delta {}", format_id(local_id), self.clock, format_id(sender), msg.timestamp, format_delta(&msg.delta));
+
         // filter out log entries with an id that is already in the log
         msg.delta.retain(|entry| !self.log.contains(entry));
 
-        if msg.delta.is_empty() { return }
+        if msg.delta.is_empty() {
+            println!("{} | already have all received changes, doing nothing.", format_id(local_id));
+            return
+        }
 
         // compatible, can simply fast forward the local state
         if self.clock < msg.timestamp {
-            let n = msg.delta.len();
-
             // apply delta to state
             self.data.apply_log(msg.delta.iter_mut());
 
             // update local clock
             self.clock.merge(&msg.timestamp);
             self.clock.increment(self.group.local_id());
-
+            
+            println!("{} | {} applied changes received from {}, appended {}", format_id(local_id), self.clock, format_id(sender), format_delta(&msg.delta));
+            
             // update log
             for entry in msg.delta {
                 self.log.insert(LogEntry {
@@ -169,10 +191,6 @@ where
                 });
             }
 
-            println!("Applied {} commands from {}, timestamp now is {}", n, sender, self.clock);
-            println!("State: {:?}", self.data);
-            println!("Log: {}", self.log.len());
-
             return
         }
 
@@ -181,8 +199,6 @@ where
             // identify divergence point
             let local_id = self.group.local_id();
             let divergence_version = msg.timestamp.get(&local_id);
-
-            println!("Received conflicting delta, local={}, remote={}", self.clock, msg.timestamp);
             
             // get divergent local state
             let i = self.log.iter()
@@ -194,28 +210,33 @@ where
             // get divergent remote state
             let remote_delta: &mut [LogEntry<T::Command>]  = &mut msg.delta;
             
-            println!("local_delta={}, remote_delta={}", local_delta.len(), remote_delta.len());
-
+            
             // resolve conflict, update state and get merged log entries.
-            let merged_delta = self.data.resolve(local_delta, remote_delta);
+            let mut merged_delta = self.data.resolve(local_delta, remote_delta);
+            
+            println!("{} | resolving conflict. local={}, remote={}", format_id(local_id), format_delta(local_delta), format_delta(remote_delta));
             
             // update local clock
             self.clock.merge(&msg.timestamp);
-            self.clock.increment(self.group.local_id());
-            println!("Clock now is {}", self.clock);
-
+            // increment otherwise it will increment for each entry below
+            if merged_delta.is_empty() {
+                self.clock.increment(self.group.local_id());
+            }
+            
             // update clock_lu
             
             // update log
-            println!("Resulted in {} merged commands.", merged_delta.len());
             self.log.drain(i..);
-            for mut entry in merged_delta {
+            for entry in &mut merged_delta {
+                // for each entry, increment local counter
+                self.clock.increment(self.group.local_id());
                 entry.timestamp = self.clock.clone();
-                self.log.insert(entry);
+                self.log.insert(entry.clone());
             }
-
-            println!("State: {:?}", self.data);
-            println!("Log: {}", self.log.len());
+            println!("{} | {} applied merged delta from {} {}", format_id(local_id), self.clock, format_id(sender), format_delta(&merged_delta));
+            
+            // println!("State: {:?}", self.data);
+            // println!("Log: {}", self.log.len());
 
             // notify sender
             self.send(sender);
@@ -244,8 +265,8 @@ where
         }
 
         self.clock.increment(local_id);
-
-        println!("Sending delta since {} (now is {}) to {}, got {} commands", last_sent, self.clock.get(&local_id), id, delta.len());
+        
+        println!("{} | {} send to {} delta {}", format_id(local_id), self.clock, format_id(id), format_delta(&delta));
 
         let data = ReplicationData {
             timestamp: self.clock.clone(),
@@ -263,8 +284,9 @@ mod tests {
     use std::{fmt::Debug, net::SocketAddr, thread::sleep, time::Duration};
 
     use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-    use crate::{group::TcpGroup, replication::{Replicated, ReplicationData}, state::Replicable, types::{Counter, CounterCommand}};
+    use crate::{group::{TcpGroup, format_id}, replication::{Replicated, ReplicationData}, state::Replicable, types::{Counter, CounterCommand, Map, MapCommand}};
 
     fn poll_groups<T>(nodes: &mut Vec<TcpGroup<T>>, rep: usize)
     where T: Serialize + for<'de> Deserialize<'de>
@@ -303,8 +325,9 @@ mod tests {
 
         addresses.sort();
     
-        for &addr in &addresses {
-            let group = TcpGroup::new(addr);
+        for (i, &addr) in addresses.iter().enumerate() {
+            let id = Uuid::from_u128(i as u128);
+            let group = TcpGroup::new_with_id(addr, id);
             groups.push(group);
         }
 
@@ -399,6 +422,33 @@ mod tests {
             let counter = replica.get();
             println!("[{}] {}", replica.group().local_addr(), counter.value);
             assert_eq!(counter.value, 3);
+        }
+    }
+
+    #[test]
+    fn conflict_resolution_preserved_order() {
+        let mut r = init_replicas::<Map<i32, Counter>>(vec![
+            "127.0.0.1:8000",
+            "127.0.0.1:8001",
+        ]);
+        let id0 = r[0].id();
+        let _id1 = r[1].id();
+
+        r[0].apply(MapCommand::Insert(0, Counter::new(0)));
+        r[1].apply(MapCommand::Insert(0, Counter::new(1)));
+
+        r[1].sync_with(id0);
+
+        poll_replicas(&mut r, 100);
+
+        println!("Results:");
+        for replica in &mut r {
+            let map = replica.get();
+            println!("[{}] {} | {:?} {}", replica.group().local_addr(), format_id(replica.id()), map.get(&0), replica.clock());
+        }
+        for replica in &mut r {
+            let map = replica.get();
+            assert_eq!(map.get(&0).unwrap().value, 1);
         }
     }
 }

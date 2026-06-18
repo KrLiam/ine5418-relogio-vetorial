@@ -1,8 +1,8 @@
-use std::{cmp::Ordering, hash::{Hash, Hasher}};
+use std::{cmp::Ordering, fmt::Display, hash::{Hash, Hasher}};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::clock::VectorClock;
+use crate::{clock::VectorClock, group::format_id};
 
 /// A type that implements the command pattern for mutating state `S`.
 pub trait Command<S> {
@@ -21,6 +21,12 @@ pub struct LogId {
     pub sender: Uuid,
     /// The sequence number, usually extracted from the node's clock counter.
     pub number: u64,
+}
+impl Display for LogId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s =format!("{}#{}", format_id(self.sender), self.number);
+        write!(f, "{}", s)
+    }
 }
 
 /// An entry in the distributed log.

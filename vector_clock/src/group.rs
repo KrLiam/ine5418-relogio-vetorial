@@ -11,6 +11,18 @@ use uuid::Uuid;
 
 use serde::{Deserialize, Serialize};
 
+pub fn format_id(v: Uuid) -> String {
+    let uuid_str = v.to_string();
+    
+    let trimmed = uuid_str.trim_start_matches(|c| c == '0' || c == '-');
+    
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 
 /// Helper to create a Mio TcpListener with port reuse enabled
 fn create_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -630,7 +642,9 @@ where M: Serialize + for<'de> Deserialize<'de> {
 #[cfg(test)]
 mod tests {
     use std::{net::SocketAddr, thread::sleep, time::Duration};
-    use crate::group::TcpGroup;
+    use uuid::Uuid;
+
+use crate::group::{TcpGroup, format_id};
 
     fn poll_all<'a>(nodes: &mut [&'a mut TcpGroup<u32>], rep: usize) {
         for _ in 0..rep {
@@ -729,5 +743,12 @@ mod tests {
             assert_eq!(msg.sender, node1.local_id);
             assert_eq!(msg.value, i as u32);
         }
+    }
+
+    #[test]
+    fn test_format_uuid() {
+        println!("{}", format_id(Uuid::new_v4()));
+        println!("{}", format_id(Uuid::from_u128(3)));
+        println!("{}", format_id(Uuid::from_u128(343948239489234324)));
     }
 }
