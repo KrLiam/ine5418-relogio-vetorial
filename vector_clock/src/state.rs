@@ -1,4 +1,5 @@
 use std::{cmp::Ordering, fmt::Display, hash::{Hash, Hasher}};
+use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -61,7 +62,7 @@ pub enum TieResult {
 /// application/conflict resolution logic.
 pub trait Replicable: Sized + Default + Clone + Serialize + for<'de> Deserialize<'de> {
     /// The type that implement the Command trait for this type.
-    type Command: Command<Self> + Serialize + for<'de2> Deserialize<'de2>;
+    type Command: Command<Self> + Clone + Serialize + for<'de2> Deserialize<'de2>;
 
     
     /// Applies the log entries onto the state.
@@ -104,5 +105,62 @@ pub trait Replicable: Sized + Default + Clone + Serialize + for<'de> Deserialize
         &mut self,
         local_delta: &mut [LogEntry<Self::Command>],
         remote_delta: &mut [LogEntry<Self::Command>]
-    ) -> Vec<LogEntry<Self::Command>>;
+    ) -> Vec<LogEntry<Self::Command>> {
+        let mut local_remaining = local_delta.iter().peekable();
+        let mut remote_remaining = remote_delta.iter().peekable();
+
+        let mut merged = IndexSet::new();
+
+        loop {
+            let local = local_remaining.peek();
+            let remote = remote_remaining.peek();
+
+            let Some(&local) = local else {
+                merged.extend(remote_remaining.cloned());
+                break
+            };
+            let Some(&remote) = remote else {
+                merged.extend(local_remaining.cloned());
+                break
+            };
+
+            let order = local.timestamp.partial_cmp(&remote.timestamp);
+            match order {
+                // local > remote
+                Some(Ordering::Greater) => {
+                    merged.insert(remote.clone());
+                    remote_remaining.next();
+                },
+                // local < remote
+                Some(Ordering::Less) => {
+                    merged.insert(local.clone());
+                    local_remaining.next();
+                },
+                // local and remote are tied
+                Some(Ordering::Equal) | None => match self.resolve_tie(local, remote) {
+                    TieResult::LocalFirst => {
+                        merged.insert(local.clone());
+                        local_remaining.next();
+                    },
+                    TieResult::RemoteFirst => {
+                        merged.insert(remote.clone());
+                        remote_remaining.next();
+                    },
+                }
+            }
+        }
+        let mut merged = merged.drain(..).collect::<Vec<_>>();
+        
+        // rollback local state
+        for entry in local_delta.iter().rev() {
+            entry.command.reverse().apply(self);
+        }
+        // apply merged delta
+        for entry in merged.iter_mut() {
+            entry.command.apply(self);
+        }
+
+        merged
+    }
+
 }

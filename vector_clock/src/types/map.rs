@@ -1,8 +1,8 @@
-use std::{cmp::Ordering, collections::HashMap, hash::Hash, ops::Deref};
+use std::{collections::HashMap, hash::Hash, ops::Deref};
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::{Command, LogEntry, Replicable, TieResult};
+use crate::state::{Command, Replicable};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,70 +39,8 @@ impl<K, V> Replicable for Map<K, V>
 where
     K: PartialEq + Eq + Hash + Clone + Serialize + for<'de> Deserialize<'de>,
     V: Replicable,
-    V::Command: Clone,
 {
     type Command = MapCommand<K, V>;
-
-    fn resolve(
-        &mut self,
-        local_delta: &mut [LogEntry<Self::Command>],
-        remote_delta: &mut [LogEntry<Self::Command>]
-    ) -> Vec<LogEntry<Self::Command>> {
-        let mut local_remaining = local_delta.iter().peekable();
-        let mut remote_remaining = remote_delta.iter().peekable();
-
-        let mut merged = vec![];
-
-        loop {
-            let local = local_remaining.peek();
-            let remote = remote_remaining.peek();
-
-            let Some(&local) = local else {
-                merged.extend(remote_remaining.cloned());
-                break
-            };
-            let Some(&remote) = remote else {
-                merged.extend(local_remaining.cloned());
-                break
-            };
-
-            let order = local.timestamp.partial_cmp(&remote.timestamp);
-            match order {
-                // local > remote
-                Some(Ordering::Greater) => {
-                    merged.push(remote.clone());
-                    remote_remaining.next();
-                },
-                // local < remote
-                Some(Ordering::Less) => {
-                    merged.push(local.clone());
-                    local_remaining.next();
-                },
-                // local and remote are tied
-                Some(Ordering::Equal) | None => match self.resolve_tie(local, remote) {
-                    TieResult::LocalFirst => {
-                        merged.push(local.clone());
-                        local_remaining.next();
-                    },
-                    TieResult::RemoteFirst => {
-                        merged.push(remote.clone());
-                        remote_remaining.next();
-                    },
-                }
-            }
-        }
-        
-        // rollback local state
-        for entry in local_delta.iter().rev() {
-            entry.command.reverse().apply(self);
-        }
-        // apply merged delta
-        for entry in merged.iter_mut() {
-            entry.command.apply(self);
-        }
-
-        merged
-    }
 }
 
 
@@ -230,7 +168,7 @@ mod tests {
     use crate::types::{Counter, CounterCommand};
 
 use super::*;
-    use crate::state::LogId;
+    use crate::state::{LogEntry, LogId};
     use crate::clock::VectorClock;
     use uuid::Uuid;
 

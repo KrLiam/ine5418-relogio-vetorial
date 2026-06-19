@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::{Command, LogEntry, Replicable};
+use crate::state::{Command, Replicable};
 
 
 /// A signed integer counter.
@@ -25,27 +25,6 @@ impl Counter {
 }
 impl Replicable for Counter {
     type Command = CounterCommand;
-    
-    fn resolve(
-        &mut self,
-        local_delta: &mut [LogEntry<Self::Command>],
-        remote_delta: &mut [LogEntry<Self::Command>]
-    ) -> Vec<LogEntry<Self::Command>> {
-        // CounterCommand is commutative and associative.
-        //
-        // Simply apply the remote delta onto local state.
-        for entry in remote_delta.iter_mut() {
-            entry.command.apply(self);
-        }
-
-        // The resulting log simply contains both deltas.
-        let mut result = local_delta.iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        result.extend(remote_delta.iter().cloned());
-
-        result
-    }
 }
 
 /// Operations that can be applied to a [Counter].
