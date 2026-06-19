@@ -90,7 +90,7 @@ pub trait Replicable: Sized + Default + Clone + Serialize + for<'de> Deserialize
         match local.id.cmp(&remote.id) {
             Ordering::Greater => TieResult::RemoteFirst,
             Ordering::Less => TieResult::LocalFirst,
-            Ordering::Equal => panic!("wtf"),
+            Ordering::Equal => TieResult::LocalFirst,
         }
     }
 
