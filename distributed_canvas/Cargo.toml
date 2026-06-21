@@ -1,0 +1,15 @@
+[package]
+name = "distributed_canvas"
+version = "0.1.0"
+edition = "2024"
+default-run = "distributed_canvas"
+
+[[bin]]
+name = "distributed_canvas"
+path = "src/main.rs"
+
+[dependencies]
+vector_clock = { path = "../vector_clock" }
+eframe = "0.34"
+uuid = "1"
+rand = "0.8"

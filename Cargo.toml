@@ -4,4 +4,5 @@ members = [
     "vector_clock",
     # "card_game",
     "data_base",
+    "distributed_canvas",
 ]

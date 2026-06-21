@@ -64,6 +64,11 @@ where
         &self.group
     }
 
+    /// Returns a mutable reference to the group.
+    pub fn group_mut(&mut self) -> &mut TcpGroup<ReplicationData<T::Command>> {
+        &mut self.group
+    }
+
     pub fn id(&self) -> Uuid {
         self.group.local_id()
     }
