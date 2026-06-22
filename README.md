@@ -22,7 +22,7 @@ consistência eventual e relógios vetoriais. A aplicação mantida é o
 Para compilar a aplicação:
 
 ```bash
-cargo build -p distributed_canvas
+cargo build --release -p distributed_canvas
 ```
 
 ## Canvas distribuído
@@ -60,7 +60,7 @@ cargo run --release -p distributed_canvas --bin stress -- 127.0.0.1:9101 127.0.0
 ## Testes
 
 ```bash
-cargo test -p vector_clock -p distributed_canvas
+cargo test
 ```
 
 Para acompanhar um cenário em tempo real, abra uma janela do app para cada nó
