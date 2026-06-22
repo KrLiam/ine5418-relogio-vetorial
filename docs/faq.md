@@ -4,6 +4,12 @@ nó envia a primeira mensagem para algum peer já existente, o conflito é detec
 novo nó, o que sincroniza o estado do novo nó com o restante da rede. os nós já existentes eventualmente inserem 
 um contador para o novo nó em seus relógio vetoriais.
 
+O caso acima descreve o cenário simples, em que o novo nó ainda não possui modificações locais: como seu relógio é
+dominado pelo relógio do peer, a sincronização é um avanço (advance) unidirecional e o novo nó apenas anexa todo o log
+recebido. No cenário avançado, em que o novo nó já aplicou modificações locais antes de se conectar, os relógios ficam
+incomparáveis e a integração ocorre como uma resolução de conflito completa (Q7); O histórico local do novo nó é
+mesclado e reordenado com o log da rede via resolve_tie, em vez de uma cópia unidirecional.
+
 Q2 O que acontece se um nó morre?
 Como a lib utiliza TCP, os nós identificam que o processo remoto fechou a conexão e param de enviar mensagens a ele. 
 Entretanto, atualmente, o contador do nó morto não é removido dos relógios vetoriais, o que exigiria um mecanismo de 
@@ -33,9 +39,10 @@ Quando um processo recebe uma mensagem com timestamp conflitante em relação a 
 delta local (as operações locais conflitantes) e realiza a mesclagem com o delta conflitante recebido. a mesclagem 
 acontece da seguinte forma: interpreta-se o delta local e remoto como duas filas. Compara o timestamp da próxima entrada 
 da fila local com a próxima entrada da fila remota. Se for comparável, escolhe o que garantidamente aconteceu antes e 
-avança a fila da entrada escolhida. Em caso de serem incomparáveis, escolhe a entrada que tenha o remetente de menor UUID.
-Se for do mesmo remetente, escolhe a entrada de menor número sequencial. Repete este processo até uma das filas ficar 
-vazia, escolhendo as entradas restantes em ordem.
+avança a fila da entrada escolhida. Em caso de serem incomparáveis (concorrentes) ou de possuírem timestamps idênticos
+(caso raro, mas tratado da mesma forma pela função resolve_tie), escolhe a entrada que tenha o remetente de 
+menor UUID. Se for do mesmo remetente, escolhe a entrada de menor número sequencial. Repete este processo até 
+uma das filas ficar vazia, escolhendo as entradas restantes em ordem.
 
 Q8 O que acontece se um nó morre e volta?
 Se este não persistir o seu estado anterior, deverá escolher uma nova UUID. Por causa disso, os outros nós interpretam
