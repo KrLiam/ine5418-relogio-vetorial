@@ -14,6 +14,7 @@ fn main() {
 
     let group = TcpGroup::new(addr);
     let replicated = Replicated::new(group);
+    let title = format!("Distributed Canvas - {}", addr.port());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 560.0]),
@@ -21,7 +22,7 @@ fn main() {
     };
 
     eframe::run_native(
-        "Distributed Canvas",
+        &title,
         options,
         Box::new(|_cc| Ok(Box::new(App::new(replicated)))),
     )
