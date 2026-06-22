@@ -63,6 +63,22 @@ cargo run --release -p distributed_canvas --bin stress -- 127.0.0.1:9101 127.0.0
 cargo test -p vector_clock -p distributed_canvas
 ```
 
+Para acompanhar um cenário em tempo real, abra uma janela do app para cada nó
+visualizado e rode o teste com `--nocapture`:
+
+```bash
+cargo run -p distributed_canvas -- 127.0.0.1:9000
+cargo run -p distributed_canvas -- 127.0.0.1:9001
+
+SCN_VIEW_BASE=9000 SCN_STEP_SECS=1 \
+  cargo test -p distributed_canvas cenario_q1_entrada_novo_no -- --test-threads=1 --nocapture
+```
+
+`SCN_STEP_SECS` define o delay fixo entre passos e aceita frações de segundo.
+Quando `SCN_VIEW_BASE` está ativo, os nós internos do cenário usam a base
+`12000` por padrão para não colidir com as janelas `9000/9001`; sobrescreva com
+`SCN_PORT_BASE` se precisar de outra faixa.
+
 ## Documentação
 
 - [`docs/faq.md`](docs/faq.md): respostas sobre entrada, falha, partição,

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 use vector_clock::{
-    group::{format_id, PeerState, TcpGroup},
+    group::{PeerState, TcpGroup, format_id},
     replication::Replicated,
     types::{Atom, Map, MapCommand},
 };
@@ -21,11 +21,50 @@ use vector_clock::{
 /// Estado replicado: uma grade de células coloridas, igual ao app.
 pub type Canvas = Map<(usize, usize), Atom<String>>;
 
+const DEFAULT_PORT_BASE: u16 = 9000;
+const VIEW_MODE_PORT_BASE: u16 = 12000;
+
+fn env_u16(name: &str) -> Option<u16> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+}
+
+/// Porta base dos cenários, lida de `SCN_PORT_BASE`.
+/// Com `SCN_PORT_BASE=12000`, a porta padrão `9001` vira `12001`.
+/// Se `SCN_VIEW_BASE` estiver ativo e `SCN_PORT_BASE` não for informado, usa
+/// `12000` para não disputar as portas das janelas externas (ex.: 9000/9001).
+fn env_port_base() -> Option<u16> {
+    env_u16("SCN_PORT_BASE").or_else(|| env_u16("SCN_VIEW_BASE").map(|_| VIEW_MODE_PORT_BASE))
+}
+
+fn scenario_addr(addr: &str) -> SocketAddr {
+    let mut addr: SocketAddr = addr.parse().expect("endereço inválido");
+    let Some(base) = env_port_base() else {
+        return addr;
+    };
+
+    let offset = addr
+        .port()
+        .checked_sub(DEFAULT_PORT_BASE)
+        .expect("porta padrão do cenário abaixo de 9000");
+    let port = base as u32 + offset as u32;
+    assert!(
+        port <= u16::MAX as u32,
+        "SCN_PORT_BASE alto demais para remapear portas"
+    );
+    addr.set_port(port as u16);
+    addr
+}
+
 /// Delay fixo entre passos, lido de `SCN_STEP_SECS` (aceita fração, ex.: 1.5).
+/// `SCN_STEP_DELAY_SECS` também é aceito como alias mais explícito.
 /// Sem a variável vale 0, então a suíte normal continua rápida.
 fn env_step_delay() -> Duration {
-    std::env::var("SCN_STEP_SECS")
-        .ok()
+    ["SCN_STEP_SECS", "SCN_STEP_DELAY_SECS"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok())
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|s| *s > 0.0)
         .map_or(Duration::ZERO, Duration::from_secs_f64)
@@ -35,10 +74,29 @@ fn env_step_delay() -> Duration {
 /// Com `SCN_VIEW_BASE=9000`, o nó de índice `i` espelha na janela `9000 + i`.
 /// Sem a variável, roda headless (só terminal).
 fn env_view_base() -> Option<u16> {
-    std::env::var("SCN_VIEW_BASE")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .filter(|p| *p > 0)
+    env_u16("SCN_VIEW_BASE")
+}
+
+fn viewer_addr(base: u16, index: usize) -> SocketAddr {
+    let port = base as usize + index;
+    assert!(
+        port <= u16::MAX as usize,
+        "SCN_VIEW_BASE alto demais para a quantidade de nós do cenário"
+    );
+    format!("127.0.0.1:{port}").parse().unwrap()
+}
+
+fn assert_no_viewer_port_collision(base: u16, nodes: &[Node]) {
+    let last = base as usize + nodes.len().saturating_sub(1);
+    for node in nodes {
+        let port = node.addr.port() as usize;
+        assert!(
+            port < base as usize || port > last,
+            "porta interna {} do cenário colide com uma janela externa; \
+             use SCN_PORT_BASE=12000 ou remova a colisão com SCN_VIEW_BASE",
+            node.addr
+        );
+    }
 }
 
 /// Um participante do cenário. `rep` vira `None` quando o nó "morre".
@@ -51,10 +109,15 @@ pub struct Node {
 
 impl Node {
     fn new(label: &'static str, addr: &str, idx: u128) -> Self {
-        let addr: SocketAddr = addr.parse().expect("endereço inválido");
+        let addr = scenario_addr(addr);
         let id = Uuid::from_u128(idx);
         let rep = Replicated::new(TcpGroup::new_with_id(addr, id));
-        Node { label, addr, id, rep: Some(rep) }
+        Node {
+            label,
+            addr,
+            id,
+            rep: Some(rep),
+        }
     }
 }
 
@@ -67,7 +130,11 @@ pub enum Op {
     /// `a` passa a conhecer `b` (abre conexão TCP).
     Connect { a: usize, b: usize },
     /// `node` pinta `cell` com `color`.
-    Paint { node: usize, cell: (usize, usize), color: &'static str },
+    Paint {
+        node: usize,
+        cell: (usize, usize),
+        color: &'static str,
+    },
     /// `node` apaga `cell`.
     Erase { node: usize, cell: (usize, usize) },
     /// `from` manda seu delta para `to`.
@@ -101,16 +168,35 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    fn new(key: &'static str, title: &'static str, summary: &'static str, nodes: Vec<Node>) -> Self {
+    fn new(
+        key: &'static str,
+        title: &'static str,
+        summary: &'static str,
+        nodes: Vec<Node>,
+    ) -> Self {
         let view_base = env_view_base();
         let step_delay = env_step_delay();
         if let Some(base) = view_base {
-            let last = base as usize + nodes.len() - 1;
+            assert_no_viewer_port_collision(base, &nodes);
+            let last = base as usize + nodes.len().saturating_sub(1);
+            let internal_ports = nodes
+                .iter()
+                .map(|n| n.addr.port().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             println!(
                 "[{}] visualização ligada: abra uma janela do app por nó nas portas {}..{} \
-                 (cargo run -p distributed_canvas 127.0.0.1:<porta>)",
-                key, base, last
+                 (cargo run -p distributed_canvas 127.0.0.1:<porta>); \
+                 portas internas do cenário: {}",
+                key, base, last, internal_ports
             );
+            if !step_delay.is_zero() {
+                println!(
+                    "[{}] delay entre passos: {:.3}s",
+                    key,
+                    step_delay.as_secs_f64()
+                );
+            }
         }
         Scenario {
             key,
@@ -125,7 +211,10 @@ impl Scenario {
     }
 
     fn push(&mut self, desc: &str, op: Op) {
-        self.steps.push(Step { desc: desc.to_string(), op });
+        self.steps.push(Step {
+            desc: desc.to_string(),
+            op,
+        });
     }
 
     /// Executa o próximo passo. Devolve a descrição, ou `None` se acabou.
@@ -237,8 +326,7 @@ impl Scenario {
         let Some(base) = self.view_base else { return };
         for (i, node) in self.nodes.iter_mut().enumerate() {
             if let Some(r) = node.rep.as_mut() {
-                let vaddr: SocketAddr =
-                    format!("127.0.0.1:{}", base as usize + i).parse().unwrap();
+                let vaddr = viewer_addr(base, i);
                 if r.group().peer_id(vaddr).is_none() {
                     r.group_mut().add_node(vaddr);
                 }
@@ -253,8 +341,7 @@ impl Scenario {
         let Some(base) = self.view_base else { return };
         for (i, node) in self.nodes.iter_mut().enumerate() {
             if let Some(r) = node.rep.as_mut() {
-                let vaddr: SocketAddr =
-                    format!("127.0.0.1:{}", base as usize + i).parse().unwrap();
+                let vaddr = viewer_addr(base, i);
                 if let Some(vid) = r.group().peer_id(vaddr) {
                     r.sync_with(vid);
                 }
@@ -368,12 +455,39 @@ fn q1() -> Scenario {
             Node::new("N", "127.0.0.1:9002", 2),
         ],
     );
-    s.push("P pinta (0,0) de Red", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
-    s.push("P pinta (0,1) de Green", Op::Paint { node: 0, cell: (0, 1), color: "Green" });
+    s.push(
+        "P pinta (0,0) de Red",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
+    s.push(
+        "P pinta (0,1) de Green",
+        Op::Paint {
+            node: 0,
+            cell: (0, 1),
+            color: "Green",
+        },
+    );
     s.push("N entra e conecta em P", Op::Connect { a: 1, b: 0 });
-    s.push("N faz uma edição local: (1,0) de Blue", Op::Paint { node: 1, cell: (1, 0), color: "Blue" });
-    s.push("N manda seu delta para P (relógios incomparáveis -> conflito)", Op::Sync { from: 1, to: 0 });
-    s.push("P devolve o log completo para N", Op::Sync { from: 0, to: 1 });
+    s.push(
+        "N faz uma edição local: (1,0) de Blue",
+        Op::Paint {
+            node: 1,
+            cell: (1, 0),
+            color: "Blue",
+        },
+    );
+    s.push(
+        "N manda seu delta para P (relógios incomparáveis -> conflito)",
+        Op::Sync { from: 1, to: 0 },
+    );
+    s.push(
+        "P devolve o log completo para N",
+        Op::Sync { from: 0, to: 1 },
+    );
     s.push("rede assenta", Op::Poll { rounds: 20 });
     s
 }
@@ -392,11 +506,21 @@ fn q2() -> Scenario {
     s.push("A conecta em B", Op::Connect { a: 0, b: 1 });
     s.push("A conecta em C", Op::Connect { a: 0, b: 2 });
     s.push("B conecta em C", Op::Connect { a: 1, b: 2 });
-    s.push("A pinta (0,0) de Red", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
+    s.push(
+        "A pinta (0,0) de Red",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
     s.push("A sincroniza com todos", Op::SyncAll { node: 0 });
     s.push("rede assenta (todos com (0,0))", Op::Poll { rounds: 15 });
     s.push("B cai", Op::Kill { node: 1 });
-    s.push("A e C detectam o fechamento da conexão", Op::Poll { rounds: 10 });
+    s.push(
+        "A e C detectam o fechamento da conexão",
+        Op::Poll { rounds: 10 },
+    );
     s
 }
 
@@ -411,15 +535,38 @@ fn q3() -> Scenario {
         ],
     );
     s.push("A conecta em B", Op::Connect { a: 0, b: 1 });
-    s.push("A pinta (0,0) de Red", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
+    s.push(
+        "A pinta (0,0) de Red",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
     s.push("A sincroniza com B", Op::SyncAll { node: 0 });
     s.push("rede assenta", Op::Poll { rounds: 12 });
     s.push("A cai", Op::Kill { node: 0 });
-    s.push("A volta reusando o mesmo UUID, sem estado", Op::Restart { node: 0, new_id: false });
+    s.push(
+        "A volta reusando o mesmo UUID, sem estado",
+        Op::Restart {
+            node: 0,
+            new_id: false,
+        },
+    );
     s.push("A reconecta em B", Op::Connect { a: 0, b: 1 });
-    s.push("A pinta (5,5) de Blue (id colide com o antigo)", Op::Paint { node: 0, cell: (5, 5), color: "Blue" });
+    s.push(
+        "A pinta (5,5) de Blue (id colide com o antigo)",
+        Op::Paint {
+            node: 0,
+            cell: (5, 5),
+            color: "Blue",
+        },
+    );
     s.push("A tenta sincronizar com B", Op::SyncAll { node: 0 });
-    s.push("rede assenta (B descarta o id repetido)", Op::Poll { rounds: 15 });
+    s.push(
+        "rede assenta (B descarta o id repetido)",
+        Op::Poll { rounds: 15 },
+    );
     s
 }
 
@@ -435,9 +582,30 @@ fn q4() -> Scenario {
     );
     s.push("A conecta em B", Op::Connect { a: 0, b: 1 });
     s.push("A perde a conexão (para de sincronizar)", Op::Note);
-    s.push("A pinta (0,0) de Red", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
-    s.push("A pinta (0,1) de Red", Op::Paint { node: 0, cell: (0, 1), color: "Red" });
-    s.push("B pinta (1,0) de Blue em paralelo", Op::Paint { node: 1, cell: (1, 0), color: "Blue" });
+    s.push(
+        "A pinta (0,0) de Red",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
+    s.push(
+        "A pinta (0,1) de Red",
+        Op::Paint {
+            node: 0,
+            cell: (0, 1),
+            color: "Red",
+        },
+    );
+    s.push(
+        "B pinta (1,0) de Blue em paralelo",
+        Op::Paint {
+            node: 1,
+            cell: (1, 0),
+            color: "Blue",
+        },
+    );
     s.push("estados divergem", Op::Poll { rounds: 6 });
     s.push("A volta e sincroniza com B", Op::SyncAll { node: 0 });
     s.push("B sincroniza com A", Op::SyncAll { node: 1 });
@@ -459,16 +627,72 @@ fn q5() -> Scenario {
     s.push("A conecta em B", Op::Connect { a: 0, b: 1 });
     s.push("A conecta em C", Op::Connect { a: 0, b: 2 });
     s.push("B conecta em C", Op::Connect { a: 1, b: 2 });
-    s.push("A pinta (0,0)", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
-    s.push("A pinta (0,1)", Op::Paint { node: 0, cell: (0, 1), color: "Green" });
-    s.push("A pinta (0,2)", Op::Paint { node: 0, cell: (0, 2), color: "Blue" });
+    s.push(
+        "A pinta (0,0)",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
+    s.push(
+        "A pinta (0,1)",
+        Op::Paint {
+            node: 0,
+            cell: (0, 1),
+            color: "Green",
+        },
+    );
+    s.push(
+        "A pinta (0,2)",
+        Op::Paint {
+            node: 0,
+            cell: (0, 2),
+            color: "Blue",
+        },
+    );
     s.push("A sincroniza com todos", Op::SyncAll { node: 0 });
-    s.push("B pinta (1,0)", Op::Paint { node: 1, cell: (1, 0), color: "Yellow" });
-    s.push("B pinta (1,1)", Op::Paint { node: 1, cell: (1, 1), color: "Red" });
+    s.push(
+        "B pinta (1,0)",
+        Op::Paint {
+            node: 1,
+            cell: (1, 0),
+            color: "Yellow",
+        },
+    );
+    s.push(
+        "B pinta (1,1)",
+        Op::Paint {
+            node: 1,
+            cell: (1, 1),
+            color: "Red",
+        },
+    );
     s.push("B sincroniza com todos", Op::SyncAll { node: 1 });
-    s.push("C pinta (2,0)", Op::Paint { node: 2, cell: (2, 0), color: "Green" });
-    s.push("C pinta (2,1)", Op::Paint { node: 2, cell: (2, 1), color: "Blue" });
-    s.push("C pinta (2,2)", Op::Paint { node: 2, cell: (2, 2), color: "Yellow" });
+    s.push(
+        "C pinta (2,0)",
+        Op::Paint {
+            node: 2,
+            cell: (2, 0),
+            color: "Green",
+        },
+    );
+    s.push(
+        "C pinta (2,1)",
+        Op::Paint {
+            node: 2,
+            cell: (2, 1),
+            color: "Blue",
+        },
+    );
+    s.push(
+        "C pinta (2,2)",
+        Op::Paint {
+            node: 2,
+            cell: (2, 2),
+            color: "Yellow",
+        },
+    );
     s.push("C sincroniza com todos", Op::SyncAll { node: 2 });
     s.push("todos trocam tudo", Op::Poll { rounds: 25 });
     s
@@ -488,11 +712,28 @@ fn q6() -> Scenario {
     );
     s.push("partição 1: A conecta em B", Op::Connect { a: 0, b: 1 });
     s.push("partição 2: C conecta em D", Op::Connect { a: 2, b: 3 });
-    s.push("A pinta (0,0) de Red e sincroniza com B", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
+    s.push(
+        "A pinta (0,0) de Red e sincroniza com B",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
     s.push("A -> B", Op::Sync { from: 0, to: 1 });
-    s.push("C pinta (1,1) de Green e sincroniza com D", Op::Paint { node: 2, cell: (1, 1), color: "Green" });
+    s.push(
+        "C pinta (1,1) de Green e sincroniza com D",
+        Op::Paint {
+            node: 2,
+            cell: (1, 1),
+            color: "Green",
+        },
+    );
     s.push("C -> D", Op::Sync { from: 2, to: 3 });
-    s.push("dois estados divergentes em paralelo", Op::Poll { rounds: 6 });
+    s.push(
+        "dois estados divergentes em paralelo",
+        Op::Poll { rounds: 6 },
+    );
     s.push("rede volta: A conecta em C", Op::Connect { a: 0, b: 2 });
     s.push("rede volta: B conecta em D", Op::Connect { a: 1, b: 3 });
     s.push("A sincroniza com todos", Op::SyncAll { node: 0 });
@@ -517,12 +758,29 @@ fn q7() -> Scenario {
     s.push("A conecta em B", Op::Connect { a: 0, b: 1 });
     s.push("A conecta em C", Op::Connect { a: 0, b: 2 });
     s.push("B conecta em C", Op::Connect { a: 1, b: 2 });
-    s.push("A pinta (0,0) de Red", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
-    s.push("B pinta (0,0) de Blue (mesma célula, concorrente)", Op::Paint { node: 1, cell: (0, 0), color: "Blue" });
+    s.push(
+        "A pinta (0,0) de Red",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
+    s.push(
+        "B pinta (0,0) de Blue (mesma célula, concorrente)",
+        Op::Paint {
+            node: 1,
+            cell: (0, 0),
+            color: "Blue",
+        },
+    );
     s.push("A sincroniza com todos", Op::SyncAll { node: 0 });
     s.push("B sincroniza com todos", Op::SyncAll { node: 1 });
     s.push("C sincroniza com todos", Op::SyncAll { node: 2 });
-    s.push("rede assenta (todos com a mesma cor)", Op::Poll { rounds: 25 });
+    s.push(
+        "rede assenta (todos com a mesma cor)",
+        Op::Poll { rounds: 25 },
+    );
     s
 }
 
@@ -537,14 +795,37 @@ fn q8() -> Scenario {
         ],
     );
     s.push("A conecta em B", Op::Connect { a: 0, b: 1 });
-    s.push("A pinta (0,0) de Red", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
-    s.push("A pinta (0,1) de Green", Op::Paint { node: 0, cell: (0, 1), color: "Green" });
+    s.push(
+        "A pinta (0,0) de Red",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
+    s.push(
+        "A pinta (0,1) de Green",
+        Op::Paint {
+            node: 0,
+            cell: (0, 1),
+            color: "Green",
+        },
+    );
     s.push("A sincroniza com B", Op::SyncAll { node: 0 });
     s.push("rede assenta (B tem o histórico)", Op::Poll { rounds: 12 });
     s.push("A morre", Op::Kill { node: 0 });
-    s.push("A volta com UUID novo, sem estado", Op::Restart { node: 0, new_id: true });
+    s.push(
+        "A volta com UUID novo, sem estado",
+        Op::Restart {
+            node: 0,
+            new_id: true,
+        },
+    );
     s.push("A reconecta em B", Op::Connect { a: 0, b: 1 });
-    s.push("B manda todo o histórico para o novo A", Op::SyncAll { node: 1 });
+    s.push(
+        "B manda todo o histórico para o novo A",
+        Op::SyncAll { node: 1 },
+    );
     s.push("rede assenta (A recuperado)", Op::Poll { rounds: 20 });
     s
 }
@@ -563,10 +844,34 @@ fn q9() -> Scenario {
     s.push("A conecta em B", Op::Connect { a: 0, b: 1 });
     s.push("A conecta em C", Op::Connect { a: 0, b: 2 });
     s.push("B conecta em C", Op::Connect { a: 1, b: 2 });
-    s.push("A pinta (0,0) de Red", Op::Paint { node: 0, cell: (0, 0), color: "Red" });
-    s.push("B pinta (1,1) de Green", Op::Paint { node: 1, cell: (1, 1), color: "Green" });
-    s.push("C pinta (2,2) de Blue", Op::Paint { node: 2, cell: (2, 2), color: "Blue" });
-    s.push("A, B e C sincronizam ao mesmo tempo", Op::SyncAll { node: 0 });
+    s.push(
+        "A pinta (0,0) de Red",
+        Op::Paint {
+            node: 0,
+            cell: (0, 0),
+            color: "Red",
+        },
+    );
+    s.push(
+        "B pinta (1,1) de Green",
+        Op::Paint {
+            node: 1,
+            cell: (1, 1),
+            color: "Green",
+        },
+    );
+    s.push(
+        "C pinta (2,2) de Blue",
+        Op::Paint {
+            node: 2,
+            cell: (2, 2),
+            color: "Blue",
+        },
+    );
+    s.push(
+        "A, B e C sincronizam ao mesmo tempo",
+        Op::SyncAll { node: 0 },
+    );
     s.push("...", Op::SyncAll { node: 1 });
     s.push("...", Op::SyncAll { node: 2 });
     s.push("mais uma rodada de sincronização", Op::SyncAll { node: 0 });
@@ -577,7 +882,7 @@ fn q9() -> Scenario {
 }
 
 // =========================================================================
-// Testes de integração: cada um reproduz um caso e confere o estado final.
+// Testes unitários de cenário: cada um reproduz um caso e confere o estado final.
 // Rode com:  cargo test -p distributed_canvas -- --nocapture --test-threads=1
 // =========================================================================
 
@@ -618,7 +923,11 @@ mod tests {
         s.run_all();
         // B mantém o evento antigo; o novo de A foi descartado como id repetido.
         assert_eq!(s.color_at(1, (0, 0)).as_deref(), Some("Red"));
-        assert_eq!(s.color_at(1, (5, 5)), None, "B não deveria ver a célula nova");
+        assert_eq!(
+            s.color_at(1, (5, 5)),
+            None,
+            "B não deveria ver a célula nova"
+        );
         // O novo A não recuperou o histórico antigo.
         assert_eq!(s.color_at(0, (0, 0)), None, "A novo não deveria ter (0,0)");
         assert_eq!(s.color_at(0, (5, 5)).as_deref(), Some("Blue"));
@@ -650,8 +959,18 @@ mod tests {
         let mut s = q6();
         s.run_all();
         for n in [0, 1, 2, 3] {
-            assert_eq!(s.color_at(n, (0, 0)).as_deref(), Some("Red"), "nó {} sem (0,0)", n);
-            assert_eq!(s.color_at(n, (1, 1)).as_deref(), Some("Green"), "nó {} sem (1,1)", n);
+            assert_eq!(
+                s.color_at(n, (0, 0)).as_deref(),
+                Some("Red"),
+                "nó {} sem (0,0)",
+                n
+            );
+            assert_eq!(
+                s.color_at(n, (1, 1)).as_deref(),
+                Some("Green"),
+                "nó {} sem (1,1)",
+                n
+            );
         }
     }
 
@@ -660,7 +979,10 @@ mod tests {
         let mut s = q7();
         s.run_all();
         // Não importa qual cor vence; importa que todos concordem.
-        assert!(agree(&s, &[0, 1, 2], (0, 0)), "nós divergem na célula em conflito");
+        assert!(
+            agree(&s, &[0, 1, 2], (0, 0)),
+            "nós divergem na célula em conflito"
+        );
         assert!(s.color_at(0, (0, 0)).is_some());
     }
 
@@ -678,24 +1000,27 @@ mod tests {
         let mut s = q9();
         s.run_all();
         for n in [0, 1, 2] {
-            assert_eq!(s.cell_count(n), 3, "nó {} não convergiu (cells={})", n, s.cell_count(n));
+            assert_eq!(
+                s.cell_count(n),
+                3,
+                "nó {} não convergiu (cells={})",
+                n,
+                s.cell_count(n)
+            );
         }
     }
 
-    /// Prova, sem GUI, que o espelhamento funciona: um "viewer" headless numa
-    /// thread (na porta de uma janela) recebe o estado empurrado por um nó.
-    /// É o mesmo caminho que a janela do app usa para atualizar o canvas.
     #[test]
     fn viewer_externo_recebe_estado() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(AtomicUsize::new(0));
         let (stop_v, seen_v) = (stop.clone(), seen.clone());
 
         let viewer = std::thread::spawn(move || {
-            let addr = "127.0.0.1:9000".parse().unwrap();
+            let addr = scenario_addr("127.0.0.1:9000");
             let mut v: Replicated<Canvas> = Replicated::new(TcpGroup::new(addr));
             while !stop_v.load(Ordering::Relaxed) {
                 v.poll_with_timeout(Duration::from_millis(5));
@@ -705,10 +1030,10 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(150));
 
-        let node_addr = "127.0.0.1:19000".parse().unwrap();
+        let node_addr = scenario_addr("127.0.0.1:19000");
         let mut node: Replicated<Canvas> =
             Replicated::new(TcpGroup::new_with_id(node_addr, Uuid::from_u128(7)));
-        let viewer_addr = "127.0.0.1:9000".parse().unwrap();
+        let viewer_addr = scenario_addr("127.0.0.1:9000");
         node.group_mut().add_node(viewer_addr);
         for _ in 0..30 {
             node.poll_with_timeout(Duration::ZERO);
@@ -716,7 +1041,10 @@ mod tests {
         }
 
         node.apply(MapCommand::Insert((0, 0), Atom::new("Red".to_string())));
-        let vid = node.group().peer_id(viewer_addr).expect("viewer não virou peer");
+        let vid = node
+            .group()
+            .peer_id(viewer_addr)
+            .expect("viewer não virou peer");
         node.sync_with(vid);
 
         let mut ok = false;
