@@ -14,12 +14,11 @@ pub struct ReplicationData<C> {
     pub conflict_response: bool,
 }
 
+// Logs only the number of entries, not the items themselves: under
+// simultaneous multi-node conflicts the delta can grow continuously,
+// so printing every entry would flood the output.
 pub fn format_delta<T>(entries: &[LogEntry<T>]) -> String {
-    let entries = entries.iter()
-        .map(|e| format!("{} {}", e.id, e.timestamp))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{}]", entries)
+    format!("{} entries", entries.len())
 }
 
 /// Replicates `T` with a group of distributed nodes. `T` can be any type
