@@ -834,7 +834,8 @@ fn q9() -> Scenario {
     let mut s = Scenario::new(
         "Q9",
         "Conflitos simultâneos",
-        "Três nós editam ao mesmo tempo e sincronizam juntos. Os relógios ficam mutuamente incomparáveis; com rodadas suficientes ainda convergem, mas o delta circula bastante (ver Q9 no FAQ).",
+        "Três nós editam ao mesmo tempo e sincronizam juntos. Os relógios ficam mutuamente
+        incomparáveis; com rodadas suficientes ainda convergem, mas o delta circula bastante .",
         vec![
             Node::new("A", "127.0.0.1:9081", 1),
             Node::new("B", "127.0.0.1:9082", 2),
