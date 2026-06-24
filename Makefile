@@ -3,7 +3,7 @@
 # Uso:
 #   make run node=q1   # abre a GUI de cenários já rodando o cenário q1
 #   make run1 .. make run9   # atalhos por cenário (FAQ Q1..Q9)
-#   make run0          # três nós vazios em 8000, 8001 e 8002
+#   make run0          # três nós vazios em 8000, 8001 e 8002  (font_scale=1.5 p/ fonte maior)
 #   make clean         # mata todos os nós da rede
 #
 # Os cenários q1..q9 rodam o binário `demos`, que reproduz cada caso do FAQ
@@ -14,7 +14,8 @@ HOST     := 127.0.0.1
 CARGO    := cargo
 RUN      := $(CARGO) run --release -p $(BIN) --bin $(BIN) --
 DEMOS    := $(CARGO) run --release -p $(BIN) --bin demos --
-interval ?= 3
+interval   ?= 3
+font_scale ?= 1.0
 
 .PHONY: run clean build $(addprefix run,0 1 2 3 4 5 6 7 8 9)
 
@@ -46,12 +47,12 @@ run9:
 
 # Cenário 0: três nós vazios em 8000, 8001 e 8002.
 run0:
-	@echo "Cenário q0 -> $(HOST):8000, $(HOST):8001 e $(HOST):8002 (interval=$(interval)s)"
-	@$(RUN) $(HOST):8000 & \
+	@echo "Cenário q0 -> $(HOST):8000, $(HOST):8001 e $(HOST):8002 (interval=$(interval)s, font_scale=$(font_scale))"
+	@$(RUN) $(HOST):8000 $(font_scale) & \
 	sleep $(interval); \
-	$(RUN) $(HOST):8001 & \
+	$(RUN) $(HOST):8001 $(font_scale) & \
 	sleep $(interval); \
-	$(RUN) $(HOST):8002 & \
+	$(RUN) $(HOST):8002 $(font_scale) & \
 	wait
 
 # Mata todos os nós em execução na rede.

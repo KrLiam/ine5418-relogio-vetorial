@@ -7,10 +7,16 @@ use front::App;
 use vector_clock::{group::TcpGroup, replication::Replicated};
 
 fn main() {
-    let addr_str = std::env::args()
-        .nth(1)
-        .expect("Usage: distributed_canvas <addr>  e.g. 127.0.0.1:9000");
+    let mut args = std::env::args().skip(1);
+    let addr_str = args
+        .next()
+        .expect("Usage: distributed_canvas <addr> [font_scale]  e.g. 127.0.0.1:9000 1.5");
     let addr: SocketAddr = addr_str.parse().expect("Invalid socket address");
+    let font_scale: f32 = args
+        .next()
+        .as_deref()
+        .map(|s| s.parse().expect("font_scale must be a number, e.g. 1.5"))
+        .unwrap_or(1.0);
 
     let group = TcpGroup::new(addr);
     let replicated = Replicated::new(group);
@@ -24,8 +30,15 @@ fn main() {
     eframe::run_native(
         &title,
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
+            if font_scale != 1.0 {
+                let mut style = (*cc.egui_ctx.style()).clone();
+                for font in style.text_styles.values_mut() {
+                    font.size *= font_scale;
+                }
+                cc.egui_ctx.set_style(style);
+            }
             Ok(Box::new(App::new(replicated)))
         }),
     )

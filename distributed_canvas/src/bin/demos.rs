@@ -241,7 +241,7 @@ fn main() {
             // Aumenta as fontes de todos os estilos de texto.
             let mut style = (*cc.egui_ctx.style()).clone();
             for (_, font) in style.text_styles.iter_mut() {
-                font.size *= 1.6;
+                font.size *= 1.2;
             }
             cc.egui_ctx.set_style(style);
             Ok(Box::new(app))
