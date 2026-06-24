@@ -12,7 +12,7 @@ use distributed_canvas::scenarios::{catalog, Scenario};
 
 const ROWS: usize = 32;
 const COLS: usize = 32;
-const CELL: f32 = 8.0;
+const CELL: f32 = 14.0;
 
 fn color_of(name: &str) -> egui::Color32 {
     match name {
@@ -34,6 +34,20 @@ struct Demo {
 impl Demo {
     fn new() -> Self {
         Self { catalog: catalog(), current: None, selected: None, last_step: None }
+    }
+
+    // Pré-carrega um cenário pelo índice (usado pelo argumento de linha de comando).
+    fn with_preselected(idx: usize, run: bool) -> Self {
+        let mut demo = Self::new();
+        if idx < demo.catalog.len() {
+            demo.load(idx);
+            if run {
+                if let Some(s) = demo.current.as_mut() {
+                    s.run_all();
+                }
+            }
+        }
+        demo
     }
 
     fn load(&mut self, idx: usize) {
@@ -69,7 +83,7 @@ fn draw_canvas(ui: &mut egui::Ui, cells: &[((usize, usize), String)], alive: boo
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "morto",
-            egui::FontId::proportional(16.0),
+            egui::FontId::proportional(24.0),
             egui::Color32::WHITE,
         );
     }
@@ -110,8 +124,8 @@ impl eframe::App for Demo {
             .exact_width(280.0)
             .show(&ctx, |ui| {
                 ui.add_space(6.0);
-                ui.heading("Cenários (FAQ)");
-                ui.label("Cada botão reproduz um caso dos slides.");
+                ui.heading("Cenários");
+                ui.label("Casos:");
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for (idx, (key, title, _)) in self.catalog.iter().enumerate() {
@@ -120,7 +134,7 @@ impl eframe::App for Demo {
                         }
                     }
                 });
-                ui.separator();
+                ui.add_space(6.0);
 
                 if let Some(s) = self.current.as_ref() {
                     ui.heading(format!("{} — {}", s.key, s.title));
@@ -159,13 +173,17 @@ impl eframe::App for Demo {
 
         egui::CentralPanel::default().show(&ctx, |ui| {
             if let Some(s) = self.current.as_ref() {
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        for i in 0..s.nodes.len() {
-                            draw_node(ui, s, i);
-                            ui.add_space(10.0);
-                        }
-                    });
+                // No máximo 2 canvas por linha para não estourar a largura.
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for row in (0..s.nodes.len()).step_by(2) {
+                        ui.horizontal_top(|ui| {
+                            for i in row..(row + 2).min(s.nodes.len()) {
+                                draw_node(ui, s, i);
+                                ui.add_space(10.0);
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
                 });
             } else {
                 ui.centered_and_justified(|ui| {
@@ -198,6 +216,19 @@ impl eframe::App for Demo {
 }
 
 fn main() {
+    // Argumento opcional: "qN" ou "N" (1..9) pré-seleciona e roda o cenário.
+    let app = match std::env::args().nth(1) {
+        Some(arg) => {
+            let n: usize = arg
+                .trim_start_matches(['q', 'Q'])
+                .parse()
+                .unwrap_or_else(|_| panic!("Cenário inválido: '{arg}' (use q1..q9)"));
+            assert!((1..=9).contains(&n), "Cenário inválido: '{arg}' (use q1..q9)");
+            Demo::with_preselected(n - 1, true)
+        }
+        None => Demo::new(),
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 680.0]),
         ..Default::default()
@@ -205,7 +236,16 @@ fn main() {
     eframe::run_native(
         "Distributed Canvas — Cenários",
         options,
-        Box::new(|_cc| Ok(Box::new(Demo::new()))),
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::light());
+            // Aumenta as fontes de todos os estilos de texto.
+            let mut style = (*cc.egui_ctx.style()).clone();
+            for (_, font) in style.text_styles.iter_mut() {
+                font.size *= 1.6;
+            }
+            cc.egui_ctx.set_style(style);
+            Ok(Box::new(app))
+        }),
     )
     .unwrap();
 }

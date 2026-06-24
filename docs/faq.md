@@ -52,6 +52,11 @@ Q9 Por que múltiplos conflitos simultâneos fazem o delta crescer continuamente
 Há dois problemas distintos por trás desse sintoma. O primeiro é uma limitação da implementação atual da reconciliação;
 o segundo é uma limitação inerente aos relógios vetoriais.
 
+
+Q9 Como o nó sabe quais entradas ele tem que enviar pro outro nó?
+O nó guarda o valor do seu contador presente na última vez que ele se comunicou com o nó remoto, e aí ele manda as 
+entradas que possuem um valor maior do que esse valor que ele guardou. 
+
 ## Análise das Limitações e Justificativa de Escopo
 
 ### Limitação da Implementação

@@ -1,0 +1,597 @@
+\documentclass[aspectratio=169]{beamer}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, shapes.geometric, fit, backgrounds}
+
+\usetheme{Madrid}
+\usecolortheme{whale}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+\setbeamertemplate{section in toc}[sections numbered]
+
+\definecolor{ufscblue}{RGB}{23, 74, 128}
+\definecolor{accent}{RGB}{235, 170, 35}
+\definecolor{okgreen}{RGB}{58, 145, 94}
+\definecolor{warnred}{RGB}{180, 70, 70}
+\setbeamercolor{structure}{fg=ufscblue}
+\setbeamercolor{block title}{fg=white,bg=ufscblue}
+\setbeamercolor{block body}{bg=ufscblue!6}
+\setbeamercolor{alertblock title}{fg=white,bg=warnred}
+\setbeamercolor{alertblock body}{bg=warnred!8}
+\setbeamercolor{exampleblock title}{fg=white,bg=okgreen}
+\setbeamercolor{exampleblock body}{bg=okgreen!8}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+% Estilos para os diagramas de relógio vetorial (espaço-tempo)
+\tikzset{
+    vcproc/.style={font=\footnotesize\bfseries},
+    vcline/.style={-Latex, draw=gray!55},
+    vcev/.style={circle, fill=ufscblue, inner sep=1.5pt},
+    vctop/.style={font=\scriptsize, anchor=south, yshift=2pt},
+    vcbot/.style={font=\scriptsize, anchor=north, yshift=-2pt},
+    vcmsg/.style={-Latex, semithick, draw=accent!75!black},
+    vcnote/.style={font=\scriptsize, align=center},
+    vcdead/.style={warnred, line width=1.1pt},
+}
+
+\title[Relógios Vetoriais]{Aplicação Distribuída baseada em Relógios Vetoriais}
+\subtitle{INE 5418 -- Computação Distribuída -- Trabalho 2}
+\author{Tiago de Siqueira \and William Kraus}
+\institute[UFSC]{Departamento de Informática e Estatística -- UFSC}
+\date{Semestre 2026/1}
+
+\begin{document}
+
+    \begin{frame}
+        \titlepage
+    \end{frame}
+
+    \begin{frame}{Roteiro}
+        \tableofcontents
+    \end{frame}
+
+% =====================================================================
+    \section{Contexto}
+% =====================================================================
+
+    \begin{frame}{Problema estudado}
+        \begin{block}{Objetivo}
+            Manter um mesmo estado replicado em vários processos independentes, mesmo quando cada um
+            edita ao mesmo tempo e as mensagens chegam fora de ordem.
+        \end{block}
+        \vspace{0.3cm}
+        \begin{columns}[T,onlytextwidth]
+            \begin{column}{0.54\textwidth}
+                \begin{itemize}
+                    \item Cada processo altera sua própria cópia do estado.
+                    \item As alterações viajam pela rede como deltas, por cima de TCP.
+                    \item Não existe um relógio global que ordene tudo.
+                    \item O sistema tem que separar o que aconteceu antes do que aconteceu em paralelo.
+                \end{itemize}
+            \end{column}
+            \begin{column}{0.42\textwidth}
+                \begin{alertblock}{Por que é difícil}
+                    Se dois nós editam o mesmo estado sem terem conversado antes, olhar só a ordem de
+                    chegada das mensagens não resolve.
+                \end{alertblock}
+            \end{column}
+        \end{columns}
+    \end{frame}
+
+    \begin{frame}{Aplicação implementada}
+        \begin{columns}[T,onlytextwidth]
+            \begin{column}{0.50\textwidth}
+                \begin{block}{Canvas distribuído}
+                    Um quadro compartilhado em que cada processo guarda sua própria grade de células
+                    coloridas.
+                \end{block}
+                \begin{itemize}
+                    \item Cada janela aberta é um processo independente.
+                    \item Modificar uma célula resulta em um comando que é replicado.
+                    \item Capacidade de ativar e desativar a sincronização.
+                    \item Lista de participantes conectados.
+                \end{itemize}
+            \end{column}
+            \begin{column}{0.46\textwidth}
+                \centering
+                \begin{tikzpicture}[cell/.style={draw,minimum width=0.46cm,minimum height=0.32cm}]
+                \foreach \r in {0,...,5} {
+                    \foreach \c in {0,...,9} {
+                        \node[cell, fill=white] at ({\c*0.46},{-\r*0.32}) {};
+                    }
+                }
+                \node[cell,fill=red!70]          at (0.92,-0.64) {};
+                \node[cell,fill=blue!65]         at (2.30,-0.96) {};
+                \node[cell,fill=green!60!black]  at (3.68,-1.60) {};
+                % \node[cell,fill=accent!85]       at (1.84,-1.92) {};
+                \node[cell,fill=purple!65]       at (4.14,-0.32) {};
+                \end{tikzpicture}
+
+                \vspace{0.35cm}
+                {\small Estado replicado como\\ \code{Map<(linha,coluna), Atom<cor>>}}
+            \end{column}
+        \end{columns}
+    \end{frame}
+
+% =====================================================================
+    \section{Building Block}
+% =====================================================================
+
+    \begin{frame}{Relógios vetoriais e ordem causal}
+        \begin{block}{Ideia}
+            Cada nó mantém um contador no vetor. Ao comparar dois relógios vetoriais, é possível identificar se um evento aconteceu antes de outro (causalidade) ou se estes acontecem em paralelo.
+        \end{block}
+        \vspace{0.1cm}
+        \begin{columns}[T,onlytextwidth]
+            \begin{column}{0.52\textwidth}
+                \begin{itemize}
+                    \item Ao alterar o estado localmente, incrementa-se o contador associado ao nó local ($T[i] = T[i] +1$).
+                    \item Toda mensagem leva junto o relógio do remetente.
+                    \item Ao receber uma mensagem, pega-se o maior valor de cada contador ($T'[j] = max(T[j], msg.t[j])$ para todo $j$) e incrementa o contador local.
+                \end{itemize}
+            \end{column}
+            \begin{column}{0.46\textwidth}
+                \centering
+                \begin{tabular}{lll}
+                    \toprule
+                    A & B & Relação \\
+                    \midrule
+                    $[2,0,0]$ & $[2,1,0]$ & A acontece antes de B \\
+                    $[2,1,0]$ & $[2,1,0]$ & Igual \\
+                    $[2,0,1]$ & $[1,2,0]$ & Concorrentes \\
+                    \bottomrule
+                \end{tabular}
+                \begin{exampleblock}{Obs}
+                    Utiliza-se um mapa para indexar os contadores com base em um identificador único global (UUID) dos processos.
+                \end{exampleblock}
+            \end{column}
+        \end{columns}
+    \end{frame}
+
+    \begin{frame}{Arquitetura da solução}
+        \begin{center}
+            \begin{tikzpicture}[
+                proc/.style={draw, rounded corners, fill=ufscblue!6, minimum width=3.0cm, minimum height=1.7cm},
+                lay/.style={draw, fill=white, rounded corners, minimum width=2.6cm, minimum height=0.38cm, font=\scriptsize},
+                bus/.style={draw, rounded corners, fill=accent!25, minimum width=9.8cm, minimum height=0.65cm, font=\small},
+                link/.style={Latex-Latex, thick, draw=ufscblue}
+            ]
+            \node[proc] (p1) at (0,0) {};
+            \node[proc] (p2) at (3.4,0) {};
+            \node[proc] (p3) at (6.8,0) {};
+            \foreach \p/\n in {p1/p1, p2/p2, p3/p3} {
+                \node[font=\scriptsize] at ($(\p.north)+(0,-0.18)$) {\textbf{\n}};
+                \node[lay] at ($(\p.center)+(0,0.28)$) {Aplicação};
+                \node[lay] at ($(\p.center)+(0,-0.14)$) {\code{Replicated<T>}};
+                \node[lay] at ($(\p.center)+(0,-0.56)$) {\code{TcpGroup}};
+            }
+            \node[bus] (bus) at (3.4,-1.95) {Camada de comunicação — Berkeley sockets (TCP / JSON)};
+            \draw[link] (p1.south) -- (p1.south|-bus.north);
+            \draw[link] (p2.south) -- (p2.south|-bus.north);
+            \draw[link] (p3.south) -- (p3.south|-bus.north);
+            \end{tikzpicture}
+        \end{center}
+        \begin{itemize}
+            \item \code{TcpGroup} cuida das conexões TCP, do handshake, dos UUIDs e do envio ponto a ponto.
+            \item \code{Replicated<T>} guarda o relógio, replica um log genérico de operações, monta deltas de log e resolve conflitos.
+            \item \code{T} (o dado replicado) deve implementar a interface \code{Replicable} que define a lista de operações (padrão de projeto \emph{Command}) e o mecanismo de resolução de conflitos.
+        \end{itemize}
+    \end{frame}
+
+    \begin{frame}{API da biblioteca}
+        \begin{columns}[T,onlytextwidth]
+            \begin{column}{0.49\textwidth}
+                \begin{block}{Comunicação --- \code{TcpGroup}}
+                    \begin{itemize}
+                        \item \code{new(addr)}
+                        \item \code{add\_node(addr)}
+                        \item \code{send(id, data)}
+                        \item \code{poll\_with\_timeout(t)}
+                        \item \code{peers()}, \code{ids()}
+                    \end{itemize}
+                \end{block}
+            \end{column}
+            \begin{column}{0.49\textwidth}
+                \begin{block}{Replicação --- \code{Replicated<T>}}
+                    \begin{itemize}
+                        \item \code{new(group)}
+                        \item \code{apply(command)}
+                        \item \code{sync\_one()}, \code{sync\_all()}
+                        \item \code{sync\_with(id)}
+                        \item \code{clock()}, \code{log()}, \code{get()}
+                    \end{itemize}
+                \end{block}
+            \end{column}
+        \end{columns}
+        \vspace{0.2cm}
+        \begin{exampleblock}{Tipos prontos}
+            \code{Counter}, \code{Map<K,V>} e \code{Atom<T>} já implementam \code{Replicable}.
+        \end{exampleblock}
+    \end{frame}
+
+% =====================================================================
+
+% \begin{frame}{Evento local e sincronização}
+%     \begin{center}
+%         \begin{tikzpicture}[
+%             step/.style={draw, rounded corners, align=center, minimum width=2.7cm, minimum height=0.8cm, fill=ufscblue!7, font=\small},
+%             arrow/.style={-Latex, thick}]
+%             \node[step] (a) {1. \code{apply}\\soma no relógio};
+%             \node[step, right=0.7cm of a] (b) {2. cria \code{LogEntry}\\\code{sender\#seq}};
+%             \node[step, right=0.7cm of b] (c) {3. aplica o comando\ no estado local};
+%             \node[step, below=0.7cm of b] (d) {4. \code{sync}\\monta o delta};
+%             \node[step, right=0.7cm of d] (e) {5. envia\\\code{ReplicationData}};
+%             \draw[arrow] (a) -- (b);
+%             \draw[arrow] (b) -- (c);
+%             \draw[arrow] (c) |- (d);
+%             \draw[arrow] (d) -- (e);
+%         \end{tikzpicture}
+%     \end{center}
+% \end{frame}
+
+    \begin{frame}{Troca de dados}
+        \begin{block}{Mensagem trocada}
+            \code{ReplicationData \{ timestamp, delta, conflict\_response \}}
+        \end{block}
+        \begin{itemize}
+            \item O \code{timestamp} leva o relógio vetorial do remetente no momento do envio.
+            \item O \code{delta} é a parte do log que o destino (provavelmente) ainda não conhece.
+            \item A flag \code{conflict\_response} descreve se é uma resposta a uma mensagem anterior.
+        \end{itemize}
+        \begin{block}{Entrada do log}
+            \code{LogEntry \{ id, timestamp, command \}}
+        \end{block}
+        \begin{itemize}
+            \item \code{id} guarda o UUID do remetente e o número de sequência (valor do contador do remetente no momento da criação da mensagem).
+            \item \code{timestamp} é um relógio vetorial utilizado na ordenação das entradas no log.
+            \item \code{command} é a operação em cima do tipo replicado \code{T}.
+        \end{itemize}
+    \end{frame}
+
+    \begin{frame}{Como o conflito é resolvido}
+        \begin{center}
+            \begin{tikzpicture}[
+                step/.style={draw, rounded corners, align=center, minimum width=2.7cm, minimum height=0.8cm, fill=ufscblue!7, font=\small},
+                box/.style={draw, rounded corners, minimum width=2.9cm, minimum height=0.72cm, align=center, fill=ufscblue!7, font=\small},
+                dec/.style={draw, diamond, aspect=2.4, align=center, inner sep=1pt, fill=accent!20, font=\scriptsize},
+                arrow/.style={-Latex, thick}
+            ]
+            \node[box] (start) {Compara a próxima entrada do\\delta local e remoto};
+            \node[dec, below=0.6cm of start] (cmp) {Timestamps\\comparáveis?};
+            \node[box, left=1.3cm of cmp] (causal) {Escolhe a que \\acontece antes};
+            \node[box, right=1.3cm of cmp] (tie) {\code{Resolve empate}\\menor UUID, depois seq};
+            \node[box, below=0.85cm of cmp] (apply) {Avança delta escolhido e compara a próxima entrada \\ até não haver entradas no delta local/remoto};
+            \draw[arrow] (start) -- (cmp);
+            \draw[arrow] (cmp) -- node[above, font=\scriptsize]{sim} (causal);
+            \draw[arrow] (cmp) -- node[above, font=\scriptsize]{não / igual} (tie);
+            \draw[arrow] (causal) |- (apply);
+            \draw[arrow] (tie) |- (apply);
+            \end{tikzpicture}
+        \end{center}
+        \begin{block}{Regra}
+            Onde existe ordem causal, ela é mantida. Onde não existe (eventos concorrentes ou com
+            relógios iguais), o desempate por \code{LogId \{ sender, number \}} garante a ordem final igual
+            em todos os nós.
+        \end{block}
+    \end{frame}
+
+    \begin{frame}[t]{Outros detalhes}
+        \begin{itemize}
+            \item Consistência eventual.
+            \item Execução otimista com rollback/re-execução (similar ao algoritmo Time Warp)
+        \end{itemize}
+    \end{frame}
+
+% =====================================================================
+    \section{Cenários}
+% =====================================================================
+
+    \begin{frame}{Entrada de um novo nó}
+        \begin{center}
+            \begin{tikzpicture}
+                \node[vcproc] at (-0.4,1.6) {P};
+                \node[vcproc] at (-0.4,0)   {N};
+                \draw[vcline] (0,1.6) -- (8,1.6);
+                \draw[vcline] (0,0)   -- (8,0);
+                \node[vcev] (p1) at (1,1.6)   {}; \node[vctop] at (p1) {$[P:1]$};
+                \node[vcev] (p2) at (2.2,1.6) {}; \node[vctop] at (p2) {$[P:2]$};
+                \node[vcev] (n1) at (3,0)     {}; \node[vcbot] at (n1) {$[N:1]$};
+                \node[vcev] (p3) at (4.4,1.6) {}; \node[vctop] at (p3) {$[P:3,N:1]$};
+                \node[vcev] (n2) at (5.8,0)   {}; \node[vcbot] at (n2) {$[P:3,N:2]$};
+                \draw[vcmsg] (n1) -- (p3);
+                \draw[vcmsg] (p3) -- (n2);
+            \end{tikzpicture}
+        \end{center}
+        O nó novo $N$ entra com um UUID inédito. Quando $N$ aplicar uma modificação local e enviar uma mensagem a $P$ com seu relógio, $P$ detecta o conflito (pois $N$ anteriormente era $0$), enviando seu delta local (que $N$ ainda não conhece).
+    \end{frame}
+
+    \begin{frame}{Morte de um nó}
+        \begin{center}
+            \begin{tikzpicture}
+                \node[vcproc] at (-0.4,2.4){A};
+                \node[vcproc] at (-0.4,1.2){B};
+                \node[vcproc] at (-0.4,0)  {C};
+                \draw[vcline] (0,2.4) -- (8,2.4);
+                \draw[vcline] (0,0)   -- (8,0);
+                \draw[draw=gray!55] (0,1.2) -- (4,1.2);
+                \node[vcev] (a1) at (1,2.4)  {}; \node[vctop] at (a1){$[1,0,0]$};
+                \node[vcev] (b1) at (1.9,1.2){};
+                \node[vcev] (b2) at (3,1.2)  {};
+                \node[vcev] (c1) at (4,0)    {}; \node[vcbot] at (c1){$[1,2,1]$};
+                \draw[vcmsg] (a1) -- (b1);
+                \draw[vcmsg] (b2) -- (c1);
+                \draw[vcdead] (3.8,1.5)--(4.2,0.9); \draw[vcdead] (3.8,0.9)--(4.2,1.5);
+                \node[vcnote, warnred, anchor=west] at (4.3,1.2){B cai};
+            \end{tikzpicture}
+        \end{center}
+        $A$ e $C$ percebem que a conexão TCP com $B$ caiu e param de mandar mensagens a ele.
+        Entretanto, o contador de $B$ permanece nos vetores dos outros nós (não há um mecanismo de consenso para decretar um nó como morto).
+    \end{frame}
+
+    \begin{frame}{Reutilização de UUID após reinício}
+        \begin{center}
+            \begin{tikzpicture}
+                \node[vcproc, text=okgreen] at (-0.7,2){com estado};
+                \node[vcproc, text=warnred] at (-0.7,0){sem estado};
+                \draw[vcline] (0,2)--(8,2);
+                \draw[vcline] (0,0)--(8,0);
+                \draw[dashed, gray] (4,2.4)--(4,-0.4);
+                \node[vcnote, anchor=south] at (4,2.45){reinício};
+                \node[vcev] (g1) at (1,2){};   \node[vctop] at (g1){$[1]$};
+                \node[vcev] (g2) at (2.4,2){}; \node[vctop] at (g2){$[2]$};
+                \node[vcev, fill=okgreen] (g3) at (5,2){}; \node[vctop] at (g3){$[3]$};
+                \node[vcnote, anchor=west] at (5.4,2){segue de onde parou};
+                \node[vcev] (r1) at (1,0){};   \node[vcbot] at (r1){$[1]$};
+                \node[vcev] (r2) at (2.4,0){}; \node[vcbot] at (r2){$[2]$};
+                \node[vcev, fill=warnred] (r3) at (5,0){}; \node[vcbot] at (r3){$[1]$};
+                \node[vcnote, anchor=west, text=warnred] at (5.4,0){peers acham que ele já viu tudo};
+            \end{tikzpicture}
+        \end{center}
+        Um nó pode reutilizar seu UUID anterior desde que persista seu relógio vetorial e estado antes de cair. Caso contrário,
+        este reaparecerá com o estado inicial e os outros nós não irão reenviar mensagems recebidas anteriormente. Neste caso, o nó deve entrar com um novo UUID.
+    \end{frame}
+
+    \begin{frame}{Retorno sem persistência de estado}
+        \begin{center}
+            \begin{tikzpicture}
+                \node[vcproc] at (-0.4,2.4){A};
+                \node[vcproc] at (-0.4,1.2){A$'$};
+                \node[vcproc] at (-0.4,0)  {B};
+                \draw[draw=gray!55] (0,2.4)--(3.4,2.4);
+                \draw[vcline] (2,1.2)--(8,1.2);
+                \draw[vcline] (0,0)--(8,0);
+                \node[vcev] (a1) at (1,2.4){}; \node[vcev] (a2) at (2.4,2.4){};
+                \draw[vcdead] (3.2,2.7)--(3.6,2.1); \draw[vcdead] (3.2,2.1)--(3.6,2.7);
+                \node[vcnote, text=warnred, anchor=west] at (3.7,2.4){A cai};
+                \node[vcev] (n1) at (2.6,1.2){}; \node[vctop] at (n1){novo UUID};
+                \draw[vcmsg] (n1) -- (4,0);
+                \node[vcev] (b1) at (4,0){};
+                \draw[vcmsg] (b1) -- (6,1.2);
+                \node[vcev] (n2) at (6,1.2){};
+                \node[vcnote, anchor=west, align=left] at (6.2,0.6){B o vê como um novo nó\\e manda todo o histórico};
+            \end{tikzpicture}
+        \end{center}
+        Sem o estado antigo, o processo não pode reaproveitar o identificador e deve escolher um inédito (resultado dos casos 2 e 3). Para o
+        restante da rede, este nó é interpretado como um nó novo que, então, recebe o histórico inteiro do primeiro vizinho que este entrar em contato.
+    \end{frame}
+
+    \begin{frame}{Perda de conexão}
+        \begin{center}
+            \begin{tikzpicture}
+                \node[vcproc] at (-0.4,1.8){A};
+                \node[vcproc] at (-0.4,0)  {B};
+                \draw[vcline] (0,1.8)--(8,1.8);
+                \draw[vcline] (0,0)--(8,0);
+                \node[vcev] (a1) at (1,1.8){}; \node[vctop] at (a1){$[1,0]$};
+                \node[vcev] (b1) at (2,0){};   \node[vcbot] at (b1){$[1,1]$};
+                \draw[vcmsg] (a1) -- (b1);
+                \draw[dashed, warnred] (2.6,2.1)--(2.6,-0.3);
+                \node[vcnote, warnred, anchor=south] at (2.6,2.12){queda};
+                \node[vcev] (a2) at (3.4,1.8){}; \node[vctop] at (a2){$[2,0]$};
+                \node[vcev] (a3) at (4.4,1.8){}; \node[vctop] at (a3){$[3,0]$};
+                \node[vcev] (b2) at (3.8,0){};   \node[vcbot] at (b2){$[1,2]$};
+                \draw[dashed, okgreen] (5.2,2.1)--(5.2,-0.3);
+                \node[vcnote, text=okgreen, anchor=south] at (5.2,2.12){volta};
+                \node[vcev] (a4) at (6.3,1.8){}; \node[vctop] at (a4){$[3,2]$};
+                \node[vcev] (b3) at (6.3,0){};   \node[vcbot] at (b3){$[3,2]$};
+                \draw[vcmsg] (a3) to[bend left=10] (b3);
+                \draw[vcmsg] (b2) to[bend left=10] (a4);
+            \end{tikzpicture}
+        \end{center}
+        Caso a conexão entre $A$ e $B$ seja interrompida, o estado dos nós irá temporariamente divergir. Ao retomar a comunicação, $A$ e $B$ verificam que seus relógios não são comparáveis, resultando na mesclagem de seus estados através do mecanismo de resolução de conflito.
+    \end{frame}
+
+% \begin{frame}{5. Crescimento e poda do log}
+%     \begin{center}
+%         \begin{tikzpicture}
+%             \node[vcproc] at (-0.4,2.2){A};
+%             \node[vcproc] at (-0.4,1.1){B};
+%             \node[vcproc] at (-0.4,0)  {C};
+%             \draw[vcline] (0,2.2)--(8,2.2);
+%             \draw[vcline] (0,1.1)--(8,1.1);
+%             \draw[vcline] (0,0)--(8,0);
+%             \foreach \x in {0.8,1.6,2.4,3.2,4.0,4.8} {
+%                 \node[vcev] at (\x,2.2){};
+%                 \node[vcev] at (\x,1.1){};
+%                 \node[vcev] at (\x,0){};
+%             }
+%             \draw[dashed, okgreen, line width=1pt] (3.6,2.6)--(3.6,-0.4);
+%             \node[vcnote, text=okgreen, anchor=south, align=center] at (1.8,2.62){já conhecido por todos\\(podável)};
+%             \node[vcnote, anchor=south] at (6.2,2.62){ainda em uso};
+%         \end{tikzpicture}
+%     \end{center}
+%     Entradas de log antigas, atualmente, não são removidas, resultando no crescimento constante do uso de memória. Ao analisar os relógios vetoriais dos nós, é possível inferir um ponto da história em que todo o grupo já conhece e descartar entradas anteriores.
+% \end{frame}
+
+    \begin{frame}{Partição de rede}
+        \begin{center}
+            \begin{tikzpicture}
+                \foreach \y/\n in {2.4/A, 1.6/B, 0.8/C, 0/D} {
+                    \node[vcproc] at (-0.4,\y){\n};
+                    \draw[vcline] (0,\y)--(8,\y);
+                }
+                \node[vcev] (a1) at (1,2.4){}; \node[vcev] (b1) at (1.8,1.6){}; \draw[vcmsg](a1)--(b1);
+                \node[vcev] (c1) at (1,0.8){}; \node[vcev] (d1) at (1.8,0){};   \draw[vcmsg](c1)--(d1);
+                \draw[dashed, warnred, line width=1pt] (2.6,2.7)--(2.6,-0.3);
+                \draw[dashed, warnred, line width=1pt] (5.0,2.7)--(5.0,-0.3);
+                \node[vcnote, text=warnred, anchor=south] at (3.8,2.72){partição};
+                \node[vcev] (a2) at (3.4,2.4){}; \node[vcev] (b2) at (4.2,1.6){}; \draw[vcmsg](a2)--(b2);
+                \node[vcev] (c2) at (3.4,0.8){}; \node[vcev] (d2) at (4.2,0){};   \draw[vcmsg](c2)--(d2);
+                \node[vcev] (a3) at (5.6,2.4){};
+                \node[vcev] (c3) at (6.6,0.8){};
+                \draw[vcmsg] (a3) -- (c3);
+                \node[vcnote, anchor=west] at (6.7,1.6){reconcilia};
+            \end{tikzpicture}
+        \end{center}
+        Caso a rede se divida, os nós continuam editando os dados isoladamente, resultando em estados divergentes. Ao reestabelecer a conexão, os relógios vetoriais apontam a concorrência dos eventos e desencadeia a troca das mensagens conflitantes entre os nós anteriormente isolados.
+    \end{frame}
+
+    \begin{frame}{Resolução de conflito na prática}
+        \begin{center}
+            \begin{tikzpicture}
+                \node[vcproc] at (-0.4,2.4){A};
+                \node[vcproc] at (-0.4,1.2){B};
+                \node[vcproc] at (-0.4,0)  {C};
+                \foreach \y in {2.4,1.2,0} { \draw[vcline] (0,\y)--(8,\y); }
+                \node[vcev] (a1) at (1.5,2.4){}; \node[vctop] at (a1){$[1,0,0]$};
+                \node[vcev] (b1) at (1.5,1.2){}; \node[vctop] at (b1){$[0,1,0]$};
+                \node[vcev] (c1) at (4,0){};     \node[vcbot] at (c1){$[1,1,2]$};
+                \draw[vcmsg] (a1) -- (c1);
+                \draw[vcmsg] (b1) -- (c1);
+                \node[vcnote, anchor=west, align=left] at (4.5,0.7){A e B são concorrentes.\\C ordena pelo \code{LogId}:\\menor UUID primeiro.};
+            \end{tikzpicture}
+        \end{center}
+        Como nenhum dos dois eventos causou o outro, não há ordem natural entre eles. O desempate ocorre pela ordenação do
+        \code{LogId}, (sender uuid, msg number), que estabelece que a mensagem do nó de menor UUID / menor número de sequência deve ser aplicada primeiro.
+    \end{frame}
+
+% \begin{frame}{9. Conflitos simultâneos e crescimento do delta}
+%     \begin{center}
+%         \begin{tikzpicture}
+%             \node[vcproc] at (-0.4,2.4){A};
+%             \node[vcproc] at (-0.4,1.2){B};
+%             \node[vcproc] at (-0.4,0)  {C};
+%             \foreach \y in {2.4,1.2,0} { \draw[vcline] (0,\y)--(8,\y); }
+%             \node[vcev] (a1) at (1.4,2.4){};
+%             \node[vcev] (c1) at (1.4,0){};
+%             \draw[vcmsg] (a1) -- (2.8,1.2);
+%             \draw[vcmsg] (c1) -- (2.8,1.2);
+%             \node[vcev] (b1) at (2.8,1.2){};
+%             \draw[vcmsg] (b1) to[bend left=12]  (4.4,2.4);
+%             \draw[vcmsg] (b1) to[bend right=12] (4.4,0);
+%             \node[vcev] at (4.4,2.4){};
+%             \node[vcev] at (4.4,0){};
+%             \draw[vcmsg, draw=warnred] (4.4,2.4) to[bend left=10]  (5.8,1.2);
+%             \draw[vcmsg, draw=warnred] (4.4,0)   to[bend right=10] (5.8,1.2);
+%             \node[vcev] at (5.8,1.2){};
+%             \node[vcnote, text=warnred, anchor=west, align=left] at (6.0,1.2){a cada rodada o\\delta volta a crescer};
+%         \end{tikzpicture}
+%     \end{center}
+%     Com três nós em conflito ao mesmo tempo, B reescreve os timestamps a cada mesclagem. O ponto de
+%     corte do delta anda para trás, as mesmas entradas voltam a circular e nada estabiliza. A saída
+%     seria tornar a mesclagem idempotente, no estilo CRDT.
+% \end{frame}
+
+    \begin{frame}{Demonstração planejada}
+        \begin{columns}[T,onlytextwidth]
+            \begin{column}{0.50\textwidth}
+                \begin{block}{Execução normal}
+                    \begin{enumerate}
+                        \item Subir três processos;
+                        \item Conectar os participantes;
+                        \item Editar uma célula em A;
+                        \item Sincronizar A para B e B para C;
+                        \item Ver a mesma grade nas três réplicas.
+                    \end{enumerate}
+                \end{block}
+            \end{column}
+            \begin{column}{0.46\textwidth}
+                \begin{alertblock}{Execução especial}
+                    \begin{enumerate}
+                        \item Desligar o auto-sync;
+                        \item Editar células em nós diferentes;
+                        \item Religar o auto-sync;
+                        \item Acompanhar a convergência.
+                    \end{enumerate}
+                \end{alertblock}
+            \end{column}
+        \end{columns}
+        \vspace{0.2cm}
+        \begin{exampleblock}{O que aparece nos logs}
+            Os UUIDs, os relógios vetoriais, os deltas enviados, o momento do conflito e o estado final
+            de cada réplica.
+        \end{exampleblock}
+    \end{frame}
+
+% =====================================================================
+    \section{Avaliação}
+% =====================================================================
+
+    \begin{frame}{Limitações}
+        \begin{alertblock}{O que ainda não está resolvido}
+            \begin{itemize}
+                \item Não há consenso de membership, então o contador de um nó morto permanece no relógio dos outros nós.
+                \item Reaproveitar UUID só é seguro quando o estado é persistido localmente.
+                \item O log cresce indeterminadamente.
+                \item Problemas de tamanho do delta em casos de múltiplos conflitos simultâneos.
+            \end{itemize}
+        \end{alertblock}
+        % \begin{block}{A causa mais séria}
+        %     Reescrever os timestamps durante a mesclagem quebra a idempotência quando os conflitos se
+        %     sobrepõem. O caminho certo seria tratar o log como um CRDT.
+        % \end{block}
+    \end{frame}
+
+
+    \begin{frame}{Conclusões}
+        \begin{columns}[T,onlytextwidth]
+            \begin{column}{0.53\textwidth}
+                % \begin{exampleblock}{Resultado}
+                %     A aplicação mostra o relógio vetorial funcionando de ponta a ponta: os timestamps
+                %     nascem nos eventos, viajam pelos sockets e servem para separar causalidade de
+                %     concorrência.
+                % \end{exampleblock}
+                \begin{itemize}
+                    \item Algoritmo de replicação que serve para vários tipos replicáveis.
+                    \item A execução normal converge por avanço (consistência eventual).
+                    \item Conflitos simples convergem pela mesclagem determinística.
+                \end{itemize}
+            \end{column}
+            \begin{column}{0.42\textwidth}
+                \begin{block}{Trabalhos futuros}
+                    \begin{itemize}
+                        \item Log idempotente no estilo CRDT.
+                        \item Remoção de entradas antigas do log.
+                        \item Detecção de saída de nós.
+                    \end{itemize}
+                \end{block}
+            \end{column}
+        \end{columns}
+    \end{frame}
+
+    \begin{frame}{Referências}
+        \footnotesize
+        \begin{itemize}
+            \item M. Singhal, A. Kshemkalyani. \emph{An efficient implementation of vector clocks}. Information Processing Letters, 1992.
+            \item L. Lamport. \emph{Time, Clocks, and the Ordering of Events in a Distributed System}. CACM, 1978.
+            \item C. Fidge; F. Mattern. \emph{Vector clocks} (trabalhos independentes), 1988.
+            \item B. Charron-Bost. \emph{Concerning the size of logical clocks in distributed systems}. IPL 39(1), 1991.
+            \item M. Shapiro, N. Preguiça, C. Baquero, M. Zawirski. \emph{Conflict-free Replicated Data Types}. INRIA RR-7687 / SSS, 2011.
+            \item P. Almeida, C. Baquero, V. Fonte. \emph{Interval Tree Clocks}. OPODIS, 2008.
+        \end{itemize}
+    \end{frame}
+
+% \begin{frame}
+%     \centering
+%     \vfill
+%     {\Huge \textcolor{ufscblue}{Obrigado!}}\\[0.5cm]
+%     {\large Perguntas?}
+%     \vfill
+% \end{frame}
+
+\end{document}

@@ -36,6 +36,10 @@ impl VectorClock {
         self.values.get(id).map(|c| c.version).unwrap_or(0)
     }
 
+    pub fn ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.values.keys().copied()
+    }
+
     pub fn set(&mut self, id: Uuid, version: u64) {
         let counter = self.values.entry(id).or_default();
         counter.version = version;

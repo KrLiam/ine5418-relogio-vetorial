@@ -24,7 +24,10 @@ fn main() {
     eframe::run_native(
         &title,
         options,
-        Box::new(|_cc| Ok(Box::new(App::new(replicated)))),
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::light());
+            Ok(Box::new(App::new(replicated)))
+        }),
     )
     .unwrap();
 }

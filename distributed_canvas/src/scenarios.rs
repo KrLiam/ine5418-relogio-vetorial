@@ -375,10 +375,20 @@ impl Scenario {
     }
 
     pub fn clock_str(&self, i: usize) -> String {
-        self.nodes[i]
-            .rep
-            .as_ref()
-            .map_or_else(|| "-".to_string(), |r| format!("{}", r.clock()))
+        let Some(rep) = self.nodes[i].rep.as_ref() else {
+            return "-".to_string();
+        };
+        // União ordenada de todos os ids conhecidos no cenário, para que cada
+        // nó imprima um vetor do mesmo tamanho (0 nas posições ausentes).
+        let ids: std::collections::BTreeSet<_> = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.rep.as_ref())
+            .flat_map(|r| r.clock().ids())
+            .collect();
+        let clock = rep.clock();
+        let versions: Vec<String> = ids.iter().map(|id| clock.get(id).to_string()).collect();
+        format!("[{}]", versions.join(","))
     }
 
     pub fn log_len(&self, i: usize) -> usize {
